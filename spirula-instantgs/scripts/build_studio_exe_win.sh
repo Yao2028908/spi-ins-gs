@@ -27,6 +27,7 @@ SPGS_EXE="$ROOT/dist/spgs.exe"
 IGS_EXE="${IGS_NATIVE_EXE:-$ROOT/../instantgs-native/bin/igs-native.exe}"
 STUB="$ROOT/build/sfx/spgs-studio-stub.exe"
 MINGW="${MINGW:-x86_64-w64-mingw32-g++-posix}"
+command -v "$MINGW" >/dev/null 2>&1 || MINGW=g++
 
 for f in "$SPIRULA_EXE" "$FFMPEG_EXE" "$SPGS_EXE" "$IGS_EXE"; do
   [ -e "$f" ] || { echo "missing input: $f" >&2; exit 1; }
@@ -83,7 +84,7 @@ du -sh "$STAGE" "$STAGE"/* | sort -h | tail -8
 
 echo "==> 3/4 zipping payload (zip -9)"
 rm -f "$ROOT/build/sfx/payload.zip"
-( cd "$STAGE" && zip -9 -r -q "$ROOT/build/sfx/payload.zip" . )
+( cd "$STAGE" && if command -v zip >/dev/null 2>&1; then zip -9 -r -q "$ROOT/build/sfx/payload.zip" .; else python3 -c "import zipfile,os,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f),os.path.relpath(os.path.join(r,f),'.')) for r,_,fs in os.walk('.') for f in fs]; z.close()" "$ROOT/build/sfx/payload.zip"; fi )
 ls -lh "$ROOT/build/sfx/payload.zip"
 
 echo "==> 4/4 assembling SFX"
