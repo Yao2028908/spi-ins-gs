@@ -1,0 +1,309 @@
+===== instantgs-native v0.3.0 — 全部验证真实输出（Sat Dec 26 01:24:24 UTC 2026）=====
+===== uname: Linux 6.6.95.bck.4-rc6-amd64 x86_64 | g++ (Ubuntu 11.4.0-1ubuntu1~22.04.5) 11.4.0 | nproc=4 =====
+===== nvcc : Cuda compilation tools, release 12.8, V12.8.93 =====
+
+################ 1) make check（10 项测试）################
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -o bin/sh_check tests/sh_check.cpp
+./bin/sh_check
+degree 1: 4 coeffs, dY/ddir max_abs=1.58e-05 max_rel=3.24e-05
+degree 2: 9 coeffs, dY/ddir max_abs=3.80e-05 max_rel=4.57e-03
+degree 3: 16 coeffs, dY/ddir max_abs=7.40e-05 max_rel=9.83e-03
+SH_CHECK PASS (17400 derivative entries checked)
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -o bin/gradcheck_loss tests/gradcheck_loss.cpp src/loss.cpp
+./bin/gradcheck_loss
+dssim value: impl=0.89348987 ref=0.89348808 diff=1.79e-06
+dssim grad: checked=150 max_abs=1.43e-07 max_rel=1.20e-04
+combined d_img consistency max_abs=1.14e-09
+dssim(img==gt) = 7.347e-09 (expect ~0)
+GRADCHECK_LOSS PASS
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/gradcheck tests/gradcheck.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp
+./bin/gradcheck
+--- seed=1234 N=1 sh=0 ssim_w=0.00 ---
+loss = 0.499181  (N=1, 40x30, params=3)
+mean           max_rel=5.482e-03  max_abs=6.245e-07  (checked=3)
+log_scale      max_rel=6.754e-04  max_abs=4.095e-07  (checked=3)
+quat           max_rel=5.209e-02  max_abs=7.719e-07  (checked=4)
+opacity_logit  max_rel=7.599e-05  max_abs=8.232e-08  (checked=1)
+f_dc           max_rel=4.856e-04  max_abs=2.284e-07  (checked=3)
+f_rest         (none)
+PASS (14 params checked)
+--- seed=7 N=2 sh=1 ssim_w=0.00 ---
+loss = 0.497065  (N=2, 40x30, params=6)
+mean           max_rel=4.703e-03  max_abs=1.393e-06  (checked=6)
+log_scale      max_rel=7.809e-04  max_abs=1.162e-06  (checked=6)
+quat           max_rel=5.447e-02  max_abs=1.194e-06  (checked=8)
+opacity_logit  max_rel=6.452e-04  max_abs=5.507e-07  (checked=2)
+f_dc           max_rel=8.321e-04  max_abs=2.385e-07  (checked=6)
+f_rest         max_rel=2.759e-03  max_abs=3.135e-07  (checked=18)
+PASS (46 params checked)
+--- seed=2026 N=3 sh=2 ssim_w=0.30 ---
+loss = 0.643809  (N=3, 40x30, params=9)
+mean           max_rel=2.627e-03  max_abs=2.728e-06  (checked=9)
+log_scale      max_rel=1.201e-02  max_abs=2.686e-06  (checked=9)
+quat           max_rel=4.234e-01  max_abs=3.809e-06  (checked=12)
+opacity_logit  max_rel=1.703e-03  max_abs=1.805e-06  (checked=3)
+f_dc           max_rel=2.016e-02  max_abs=2.783e-06  (checked=9)
+f_rest         max_rel=2.054e-01  max_abs=2.775e-06  (checked=72)
+PASS (114 params checked)
+--- seed=31337 N=4 sh=3 ssim_w=0.20 ---
+loss = 0.591749  (N=4, 40x30, params=12)
+mean           max_rel=5.019e-03  max_abs=2.565e-06  (checked=12)
+log_scale      max_rel=3.293e-02  max_abs=2.278e-06  (checked=12)
+quat           max_rel=1.627e-01  max_abs=1.892e-06  (checked=16)
+opacity_logit  max_rel=1.562e-03  max_abs=7.140e-07  (checked=4)
+f_dc           max_rel=1.448e-02  max_abs=1.100e-06  (checked=12)
+f_rest         max_rel=7.276e-01  max_abs=2.034e-06  (checked=180)
+PASS (236 params checked)
+--- seed=555 N=5 sh=3 ssim_w=0.00 ---
+loss = 0.493253  (N=5, 40x30, params=15)
+mean           max_rel=6.113e-03  max_abs=1.742e-06  (checked=15)
+log_scale      max_rel=2.111e-03  max_abs=8.641e-07  (checked=15)
+quat           max_rel=8.432e-02  max_abs=1.651e-06  (checked=20)
+opacity_logit  max_rel=4.639e-04  max_abs=5.200e-07  (checked=5)
+f_dc           max_rel=1.496e-03  max_abs=3.039e-07  (checked=15)
+f_rest         max_rel=6.941e-02  max_abs=5.915e-07  (checked=225)
+PASS (295 params checked)
+GRADCHECK PASS (5 cases)
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/smoke_train tests/smoke_train.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp src/densify.cpp src/train_core.cpp src/image_io.cpp
+./bin/smoke_train
+target rendered
+[cpu] iter    0/250  cam  0  full loss = 0.084037  (n=6)
+[cpu] iter   50/250  cam  0  full loss = 0.012618  (n=6)
+[cpu] iter  100/250  cam  0  full loss = 0.007791  (n=6)
+[cpu] iter  150/250  cam  0  full loss = 0.005783  (n=6)
+[cpu] iter  200/250  cam  0  full loss = 0.004545  (n=6)
+[cpu] iter  249/250  cam  0  full loss = 0.004003  (n=6)
+smoke: first_loss=0.084037  last_loss=0.004081  iters=250  time=0.02s
+SMOKE PASS (loss dropped 95.1%)
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/densify_check tests/densify_check.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp src/densify.cpp src/train_core.cpp src/image_io.cpp
+./bin/densify_check
+prune unit: before=4 after=2 pruned=2 (expect 4->2, 2)
+reset_opacity: n=2
+densify unit: before=3 after=5 cloned=0 split=2 pruned=0
+[unit] OK
+no-densify: last_loss=0.005113 gaussians=3->3
+densify   : last_loss=0.003108 gaussians=3->17 events=9 cloned=0 split=15 pruned=1
+densify gain: 39.2% lower loss than no-densify
+DENSIFY_CHECK PASS
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/threads_equiv tests/threads_equiv.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp
+./bin/threads_equiv
+loss: 1t=0.593931161 4t=0.593931161 auto=0.593931161
+forward max abs diff: 4t=0.000e+00 auto=0.000e+00
+grads   max abs diff: 4t=6.985e-10 auto=6.985e-10
+THREADS_EQUIV PASS
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/cuda_kernel_sim tests/cuda_kernel_sim.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp
+./bin/cuda_kernel_sim
+== production heuristics + L1/D-SSIM (smooth=0 ssim=0.30) ==
+  loss cpu=0.63515381 sim=0.63515381 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+== smooth mode, L1 only (smooth=1 ssim=0.00) ==
+  loss cpu=0.47917247 sim=0.47917247 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+KERNEL_SIM PASS (CUDA kernel math == CPU reference)
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/tile_check tests/tile_check.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp
+./bin/tile_check
+tile grid: 5x4 tiles (20), entries 7.05/tile, valid gaussians 48
+tile invariants: PASS
+forward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+backward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+threads 4 vs 1 (tiled): forward=0.000e+00  mean-grad=6.985e-09  PASS
+smooth mode fallback: max_abs=0.000e+00  PASS
+TILE_CHECK PASS
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -pthread -o bin/tile_kernel_sim tests/tile_kernel_sim.cpp src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp
+./bin/tile_kernel_sim
+== tiled CUDA kernels (CPU-sim) vs tiled CPU backend ==
+  loss cpu=0.58909737 sim=0.58909737 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS (bitwise)
+TILE_KERNEL_SIM PASS (tiled CUDA kernel math == tiled CPU backend)
+g++ -O2 -std=c++17 -Wall -Wextra -Isrc -o bin/ply_check tests/ply_check.cpp src/ply_io.cpp
+./bin/ply_check
+ok  : write deg0
+ok  : read deg0
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : write deg3
+ok  : read deg3
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : shuffled 3DGS-style PLY parsed (deg inferred = 1)
+ok  : shuffled: mean mapped by name
+ok  : shuffled: opacity mapped by name
+ok  : shuffled: f_rest mapped by name
+ok  : truncate_sh deg3->deg1 re-packs channel-major bands
+ok  : truncate_sh no-op when new_deg >= current
+PLY_CHECK PASS
+
+################ 2) 端到端：v0.1 兼容路径（SH0 + L1 only + 1 线程；瓦片后端应逐位复现 0.225444 -> 0.144778）################
+scene        : /tmp/igs_scene
+sparse model : /tmp/igs_scene/sparse/0
+cameras      : 1
+images       : 3 (listed; image files not loaded by `info`)
+points3D     : 200
+backend      : cpu only (tiled; cpu-ref = naive reference; build with `make cuda` for CUDA)
+[train] scene=/tmp/igs_scene  images=3 (skipped 0)  gaussians=200 (init=colmap)  iterations=120  backend=cpu
+[train] sh_degree=0  ssim_weight=0.00  warmup_iters=0  threads=1  densify=off
+[cpu] iter    0/120  cam  1  full loss = 0.225444  (n=200)
+[cpu] iter  100/120  cam  1  full loss = 0.152953  (n=200)
+[cpu] iter  119/120  cam  2  full loss = 0.135467  (n=200)
+[done] iters=120  first_loss=0.225444  last_loss=0.144778  gaussians=200  time=1.10s
+[saved] /tmp/igs_v03_compat/point_cloud.ply
+[saved] /tmp/igs_v03_compat/result.json
+{
+  "version": "0.3.0",
+  "backend": "cpu",
+  "torch_free": true,
+  "init": "colmap",
+  "sh_degree": 0,
+  "ssim_weight": 0.000,
+  "warmup_iters": 0,
+  "threads": 1,
+  "densify": false,
+  "gaussians_initial": 200,
+  "gaussians": 200,
+  "densify_cloned": 0,
+  "densify_split": 0,
+  "densify_pruned": 0,
+  "images_used": 3,
+  "images_skipped": 0,
+  "iterations": 120,
+  "first_loss": 0.22544424,
+  "last_loss": 0.14477836,
+  "seconds": 1.101
+}
+
+
+################ 3) 端到端：v0.3 全功能（SH3 + D-SSIM 0.2 + 预热 60 + densify + 4 线程，300 步）################
+[train] scene=/tmp/igs_scene  images=3 (skipped 0)  gaussians=200 (init=colmap)  iterations=300  backend=cpu
+[train] sh_degree=3  ssim_weight=0.20  warmup_iters=60  threads=4  densify=on
+[train] warmup: 60 iterations at half resolution (64x48 -> 32x24)
+[cpu] iter    0/300  cam  1  half loss = 0.357791  (n=200)
+[cpu] iter   50/300  cam  1  half loss = 0.265200  (n=200)
+[cpu] iter   59 densify: 200 -> 170  (cloned 0, split 25, pruned 55)
+[cpu] iter  100/300  cam  1  full loss = 0.238494  (n=170)
+[cpu] iter  119 densify: 170 -> 178  (cloned 0, split 22, pruned 14)
+[cpu] iter  150/300  cam  2  full loss = 0.202101  (n=178)
+[cpu] iter  179 densify: 178 -> 178  (cloned 0, split 25, pruned 25)
+[cpu] iter  200/300  cam  1  full loss = 0.186240  (n=178)
+[cpu] iter  239 densify: 178 -> 197  (cloned 0, split 27, pruned 8)
+[cpu] iter  250/300  cam  0  full loss = 0.185716  (n=197)
+[cpu] iter  299/300  cam  0  full loss = 0.144585  (n=197)
+[done] iters=300  first_loss=0.357791  last_loss=0.132816  gaussians=197  time=0.94s
+[saved] /tmp/igs_v03_full/point_cloud.ply
+[saved] /tmp/igs_v03_full/result.json
+{
+  "version": "0.3.0",
+  "backend": "cpu",
+  "torch_free": true,
+  "init": "colmap",
+  "sh_degree": 3,
+  "ssim_weight": 0.200,
+  "warmup_iters": 60,
+  "threads": 4,
+  "densify": true,
+  "gaussians_initial": 200,
+  "gaussians": 197,
+  "densify_cloned": 0,
+  "densify_split": 99,
+  "densify_pruned": 102,
+  "images_used": 3,
+  "images_skipped": 0,
+  "iterations": 300,
+  "first_loss": 0.35779108,
+  "last_loss": 0.13281553,
+  "seconds": 0.938
+}
+
+
+################ 4) render 子命令 + 与训练内 render_first.ppm 逐字节对比 ################
+[render] ply=/tmp/igs_v03_full/point_cloud.ply (197 gaussians, SH deg 3)  camera 0 (frame_0001.jpg) 64x48  backend=cpu -> /tmp/igs_v03_full/render_cli.ppm
+cmp: render_cli.ppm == render_first.ppm (bitwise identical)
+
+################ 5) eval 子命令（PSNR/SSIM/L1）################
+[eval] ply=/tmp/igs_v03_full/point_cloud.ply (197 gaussians, SH deg 3)  scene=/tmp/igs_scene  images=3  backend=cpu
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  17.842    0.6494    0.0922
+    1  frame_0002.jpg                  18.355    0.7079    0.0831
+    2  frame_0003.jpg                  19.208    0.7174    0.0819
+[eval] mean  PSNR=18.468  SSIM=0.6916  L1=0.0858  (over 3 images)
+--- 同一场景、v0.1 兼容配置（120 步 SH0 L1）训出的 ply：---
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  14.869    0.4430    0.1514
+    1  frame_0002.jpg                  15.515    0.5132    0.1391
+    2  frame_0003.jpg                  15.725    0.5037    0.1346
+[eval] mean  PSNR=15.370  SSIM=0.4866  L1=0.1417  (over 3 images)
+--- eval --max-images 2 --save ---
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  17.842    0.6494    0.0922
+    1  frame_0002.jpg                  18.355    0.7079    0.0831
+[eval] mean  PSNR=18.098  SSIM=0.6786  L1=0.0877  (over 2 images)
+render_0000.ppm
+render_0001.ppm
+
+################ 6) --init-ply 热启动（从训好的 ply 再训 60 步）################
+[cpu] iter   50/60  cam  1  full loss = 0.105630  (n=197)
+[cpu] iter   59/60  cam  0  full loss = 0.113530  (n=197)
+[done] iters=60  first_loss=0.124947  last_loss=0.105111  gaussians=197  time=0.19s
+[saved] /tmp/igs_v03_initfromply/point_cloud.ply
+[saved] /tmp/igs_v03_initfromply/result.json
+
+################ 7) 其它后端 / CUDA 二进制 ################
+--- --backend cpu-ref（旧全局扫描后端）120 步兼容路径 ---
+[done] iters=120  first_loss=0.225444  last_loss=0.144778  gaussians=200  time=1.28s
+[saved] /tmp/igs_v03_ref/point_cloud.ply
+[saved] /tmp/igs_v03_ref/result.json
+cpu-ref ply == tiled cpu ply (bitwise identical)
+-rwxr-xr-x 1 user user 270768 Dec 26 09:22 bin/igs-native
+-rwxr-xr-x 1 user user 335864 Dec 26 09:23 bin/igs-native-cuda
+igs-native 0.3.0 (torch-free; tiled CPU/CUDA rasterizer, SH 0-3, D-SSIM, densify, warmup, PLY read/write)
+--- CUDA 二进制、cpu 后端（同一份源码编译，-DIGS_WITH_CUDA）---
+[done] iters=60  first_loss=0.337550  last_loss=0.273945  gaussians=200  time=0.23s
+[saved] /tmp/igs_v03_cudabin3/point_cloud.ply
+[saved] /tmp/igs_v03_cudabin3/result.json
+--- CUDA 二进制、--backend cuda（本容器无 GPU，预期优雅报错）---
+[igs-cuda] malloc(mx): CUDA driver version is insufficient for CUDA runtime version
+[igs-cuda] malloc(mx): CUDA driver version is insufficient for CUDA runtime version
+error: training did not complete any iteration (see messages above)
+
+################ 8) 吞吐基准 make bench（fwd+bwd+loss，L1+0.2SSIM，SH3）################
+--- 320x240, N=5000: 瓦片后端 ---
+bench[cpu]: 320x240, N=5000, threads=1, SH3, fwd+bwd+loss(L1+0.2SSIM) = 375.1 ms/iter (2.67 it/s), loss=0.0313
+bench[cpu]: 320x240, N=5000, threads=2, SH3, fwd+bwd+loss(L1+0.2SSIM) = 208.8 ms/iter (4.79 it/s), loss=0.0313
+bench[cpu]: 320x240, N=5000, threads=4, SH3, fwd+bwd+loss(L1+0.2SSIM) = 112.0 ms/iter (8.93 it/s), loss=0.0313
+--- 320x240, N=5000: 旧全局扫描参考后端（对照）---
+bench[cpu-ref]: 320x240, N=5000, threads=1, SH3, fwd+bwd+loss(L1+0.2SSIM) = 3391.5 ms/iter (0.29 it/s), loss=0.0313
+bench[cpu-ref]: 320x240, N=5000, threads=4, SH3, fwd+bwd+loss(L1+0.2SSIM) = 883.8 ms/iter (1.13 it/s), loss=0.0313
+--- 640x480, N=15000: 瓦片后端 ---
+bench[cpu]: 640x480, N=15000, threads=1, SH3, fwd+bwd+loss(L1+0.2SSIM) = 1405.7 ms/iter (0.71 it/s), loss=0.0219
+bench[cpu]: 640x480, N=15000, threads=2, SH3, fwd+bwd+loss(L1+0.2SSIM) = 757.6 ms/iter (1.32 it/s), loss=0.0219
+bench[cpu]: 640x480, N=15000, threads=4, SH3, fwd+bwd+loss(L1+0.2SSIM) = 415.2 ms/iter (2.41 it/s), loss=0.0219

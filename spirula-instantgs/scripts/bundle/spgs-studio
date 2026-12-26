@@ -1,0 +1,61 @@
+#!/bin/sh
+# spgs-studio — single-file studio launcher (Spirula GUI/SfM untouched + spgs CLI + native InstantGS trainer)
+#
+#   spirula    Spirula Studio v2026.12.15 (GUI + SfM + every spirula CLI tool)   — unmodified
+#   spgs       pipeline glue 0.3.0 (frames → sfm → adapt → check → train → export)
+#   igs-native native InstantGS trainer (C++/CUDA, torch-free, InstantGS e2a14b9 aligned)
+#   ffmpeg     static ffmpeg
+#   libcudart  CUDA 12.8 runtime next to igs-native (rpath $ORIGIN)
+set -u
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+VERSION=$(cat "$DIR/VERSION" 2>/dev/null || echo 0.3.0)
+
+export SPGS_STUDIO_HOME="${SPGS_STUDIO_HOME:-$DIR}"
+export SPIRULA_BIN="${SPIRULA_BIN:-$DIR/spirula}"
+export SPGS_IGS_NATIVE="${SPGS_IGS_NATIVE:-$DIR/igs-native}"
+export PATH="$DIR:$PATH"
+
+usage() {
+  cat <<EOF
+spgs-studio $VERSION — 单个文件，零外部依赖：Spirula（GUI / SfM / 全部工具，原样不动）+ spgs CLI + 原生 InstantGS 训练器 igs-native（C++/CUDA，无 PyTorch / 无 conda / 无 Python 运行时）
+
+  spgs-studio [gui] [路径]              打开 Spirula GUI（数据准备 / SfM / 查看 / 视频抽帧）
+  spgs-studio spirula <工具> ...         直接调 spirula 子工具（sfm / mesh / sam / export / ...）
+  spgs-studio ffmpeg ...                内置静态 ffmpeg
+  spgs-studio trainer ...               直接调 igs-native（train / eval / render / info / version）
+  spgs-studio from-workspace WS -o OUT  GUI 工作区 → 去畸变适配 → 校验 → igs-native 训练 → scene.ply
+  spgs-studio train ...                 训练（fast=1000 / default=1000 / quality=1600 步，--trainer native）
+  spgs-studio render ...                原生渲染 + 评估（igs-native eval）
+  spgs-studio run ...                   一条龙：视频/图片 → 抽帧 → SfM → 适配 → 训练 → ply
+  spgs-studio doctor                    检查 GPU / Vulkan / spirula / igs-native 状态
+  spgs-studio tools                     列出 spgs 全部入口
+  spgs-studio info                      打印内置组件版本
+  spgs-studio <spgs 参数> ...            透传给 spgs CLI
+
+环境要求：Linux x86-64（glibc ≥ 2.38，例如 Ubuntu 24.04）+ NVIDIA 显卡驱动 + Vulkan（Spirula SfM 用）。
+训练用 igs-native CUDA 内核（sm_80 / sm_86 / sm_89 + compute_89 PTX）；无 GPU 或老卡可加 "--extra --backend cpu" 退回 CPU 训练。
+EOF
+}
+
+info() {
+  echo "spgs-studio $VERSION"
+  echo "  dir       : $DIR"
+  echo "  spirula   : $(cat "$DIR/spirula.version" 2>/dev/null || echo '?')"
+  echo "  spgs      : $(cat "$DIR/spgs.version" 2>/dev/null || echo '?')"
+  echo "  trainer   : $(cat "$DIR/igs-native.version" 2>/dev/null || echo '?')"
+  echo "  ffmpeg    : $(cat "$DIR/ffmpeg.version" 2>/dev/null || echo '?')"
+}
+
+cmd="${1:-gui}"
+case "$cmd" in
+  -h|--help|help) usage; exit 0 ;;
+  -V|--version|version) info; exit 0 ;;
+  info|setup|runtime) info; exit 0 ;;
+  gui|studio) shift; exec "$SPIRULA_BIN" "$@" ;;
+  "") exec "$SPIRULA_BIN" ;;
+  spirula) shift; exec "$SPIRULA_BIN" "$@" ;;
+  ffmpeg) shift; exec "$DIR/ffmpeg" "$@" ;;
+  trainer|igs-native) shift; exec "$SPGS_IGS_NATIVE" "$@" ;;
+  doctor) shift; exec "$DIR/spgs" doctor "$@" ;;
+  *) exec "$DIR/spgs" "$@" ;;
+esac

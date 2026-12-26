@@ -1,0 +1,62 @@
+name: build-windows-studio-cuda
+# One-click cloud build of the UNIFIED Windows single-file studio with CUDA training:
+#   spirula.exe (GUI/SfM) + spgs.exe (glue) + igs-native.exe (Windows CUDA) + ffmpeg.exe
+# Push this repo to GitHub, add prebuilt spirula.exe/ffmpeg.exe (release tag "prebuilt"
+# or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.4.0.exe.
+on:
+  workflow_dispatch:
+jobs:
+  win-studio-cuda:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build spgs.exe (glue, PyInstaller)
+        shell: bash
+        run: |
+          pip install pyinstaller
+          cd spirula-instantgs
+          pyinstaller --onefile --name spgs --paths . --distpath dist --workpath build/pyi --specpath build/pyi scripts/spgs_cli.py
+          ls -l dist/spgs.exe
+
+      - name: Install CUDA 12.8
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.8.0'
+          method: 'local'
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build igs-native.exe (Windows CUDA, glue-compatible)
+        shell: cmd
+        run: |
+          cd instantgs-native
+          call scripts\build_windows_native_cuda.bat
+
+      - name: Fetch prebuilt spirula.exe / ffmpeg.exe
+        shell: bash
+        run: |
+          mkdir -p prebuilt
+          if [ ! -f prebuilt/spirula.exe ] || [ ! -f prebuilt/ffmpeg.exe ]; then
+            gh release download prebuilt -p spirula.exe -p ffmpeg.exe -D prebuilt --clobber
+          fi
+          ls -l prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Assemble unified single-file exe (SFX)
+        shell: bash
+        run: |
+          cd spirula-instantgs
+          SPGS_BUNDLE_VERSION=0.4.0 \
+          SPIRULA_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/spirula.exe" \
+          FFMPEG_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/ffmpeg.exe" \
+          IGS_NATIVE_EXE="$GITHUB_WORKSPACE/instantgs-native/bin/igs-native.exe" \
+          bash scripts/build_studio_exe_win.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spgs-studio-0.4.0-windows-cuda
+          path: spirula-instantgs/dist/spgs-studio-0.4.0.exe

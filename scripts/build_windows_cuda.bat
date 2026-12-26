@@ -1,0 +1,60 @@
+@echo off
+REM ============================================================================
+REM  InstantGS-Native  Windows CUDA build (verbatim upstream core, torch-free).
+REM  Requires: CUDA Toolkit 12.8+ (nvcc) and Visual Studio 2019/2022 (MSVC).
+REM  Run from a "x64 Native Tools Command Prompt for VS" (or let it call vcvars).
+REM  Produces: igs-upstream.exe  (static cudart; only NVIDIA driver needed at run).
+REM  Arch: sm_80/86/89/90/100/120 + compute_120 PTX (30/40/50系 + Blackwell).
+REM ============================================================================
+setlocal enabledelayedexpansion
+cd /d "%~dp0.."
+set ROOT=%CD%
+set UP=%ROOT%\upstream
+set SHIM=%ROOT%\upstream_shim
+set OUT=%ROOT%\build_win
+if not exist "%OUT%" mkdir "%OUT%"
+
+if "%CUDA_PATH%"=="" set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+set NVCC="%CUDA_PATH%\bin\nvcc.exe"
+
+REM --- locate MSVC if cl not on PATH ---
+where cl >nul 2>nul
+if errorlevel 1 (
+  for %%V in (2022 2019) do (
+    for %%E in (Community Professional Enterprise BuildTools) do (
+      if exist "C:\Program Files\Microsoft Visual Studio\%%V\%%E\VC\Auxiliary\Build\vcvars64.bat" (
+        call "C:\Program Files\Microsoft Visual Studio\%%V\%%E\VC\Auxiliary\Build\vcvars64.bat" >nul
+      )
+    )
+  )
+)
+where cl >nul 2>nul || (echo [error] MSVC cl.exe not found. Install VS C++ workload. & exit /b 1)
+
+set GENCODE=-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120
+set DEFINES=-D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__
+set INC=-I"%UP%" -I"%SHIM%" -I"%SHIM%\win" -I"%ROOT%\src" -I"%CUDA_PATH%\include"
+set HOSTCXX=/O2 /std:c++17 /EHsc /fp:precise
+set NVFLAGS=-O3 -std=c++17 --expt-relaxed-constexpr -Xcompiler "/O2 /std:c++17 /EHsc /fp:precise" %GENCODE% %DEFINES% %INC%
+
+echo [1/3] nvcc compile upstream .cu + shim kernels ...
+for /r "%UP%" %%f in (*.cu) do (
+  %NVCC% %NVFLAGS% -c "%%f" -o "%OUT%\%%~nf.cu.obj" || exit /b 1
+)
+%NVCC% %NVFLAGS% -c "%SHIM%\aten_shim_kernels.cu" -o "%OUT%\aten_shim_kernels.cu.obj" || exit /b 1
+
+echo [2/3] cl compile upstream .cpp + driver ...
+for /r "%UP%" %%f in (*.cpp) do (
+  cl /nologo %HOSTCXX% %DEFINES% %INC% /c "%%f" /Fo"%OUT%\%%~nf.cpp.obj" || exit /b 1
+)
+cl /nologo %HOSTCXX% %DEFINES% %INC% /c "%ROOT%\src\upstream_main.cpp" /Fo"%OUT%\upstream_main.obj" || exit /b 1
+cl /nologo %HOSTCXX% %DEFINES% %INC% /c "%ROOT%\src\colmap_io.cpp" /Fo"%OUT%\colmap_io.obj" || exit /b 1
+
+echo [3/3] link (static cudart) ...
+%NVCC% -O3 -std=c++17 %GENCODE% -cudart static -Xcompiler "/O2" ^
+  "%OUT%\*.cu.obj" "%OUT%\*.cpp.obj" "%OUT%\upstream_main.obj" "%OUT%\colmap_io.obj" ^
+  -o "%OUT%\igs-upstream.exe" -Xlinker "/STACK:8388608" || exit /b 1
+
+echo.
+echo OK %OUT%\igs-upstream.exe
+echo Run: igs-upstream.exe -s ^<COLMAP_scene^> --images images -m out --iterations 1000 --structure-interval 100000 --eval
+endlocal

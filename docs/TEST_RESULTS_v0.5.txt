@@ -1,0 +1,371 @@
+===== instantgs-native v0.5.0（--algo upstream 补上结构致密化：structure tensor + frequency stats + probe + optimizer prune）验证真实输出 =====
+主机: Linux x86_64, 4 核 CPU, 无 GPU, 无 torch/conda/python 依赖
+编译器: g++ 11.4.0 (-O2 -std=c++17 -Wall -Wextra), nvcc 12.8.93 (sm_89)
+合成测试场景 /tmp/igs_scene: 64x48, 3 张环境图, COLMAP 200 点（初始 1736 高斯 = 200 点 + 6x16x16 bbox 面）
+对照源码: spirula-instantgs/third_party/InstantGS (commit e2a14b9df502f1dc5222d28f2b1e26707de389a2)
+
+################ 1) 编译 ################
+$ make cpu     -> bin/igs-native       405,688 B   sha256 bb7431ce83298814d26f7909ff4cdbed1bb034b5ea258c1f5ef15b6b9db50acd   (0 warning)
+$ make cuda CUDA_HOME=/home/user/.cache/spgs_bundle/cuda_build/cuda -> bin/igs-native-cuda 474,976 B  sha256 18385da0c699d809b8dcc9bfbb00741c6f6e4cc560e16fa68fd71751e9f9356e
+  (nvcc 12.8.93 sm_89, 0 warning；本机无 GPU，仅编译 + --version 验证)
+$ ./bin/igs-native --version
+igs-native 0.5.0 (torch-free; tiled CPU/CUDA rasterizer, SH 0-3, D-SSIM, densify, warmup, PLY read/write)
+$ ./bin/igs-native-cuda --version
+igs-native 0.5.0 (torch-free; tiled CPU/CUDA rasterizer, SH 0-3, D-SSIM, densify, warmup, PLY read/write)
+
+################ 2) make check（13 项，全部通过；exit=0，约 60 s）真实输出 ################
+./bin/sh_check
+degree 1: 4 coeffs, dY/ddir max_abs=1.58e-05 max_rel=3.24e-05
+degree 2: 9 coeffs, dY/ddir max_abs=3.80e-05 max_rel=4.57e-03
+degree 3: 16 coeffs, dY/ddir max_abs=7.40e-05 max_rel=9.83e-03
+SH_CHECK PASS (17400 derivative entries checked)
+./bin/gradcheck_loss
+dssim value: impl=0.89348987 ref=0.89348808 diff=1.79e-06
+dssim grad: checked=150 max_abs=1.43e-07 max_rel=1.20e-04
+combined d_img consistency max_abs=1.14e-09
+dssim(img==gt) = 7.347e-09 (expect ~0)
+GRADCHECK_LOSS PASS
+./bin/gradcheck_loss_up
+[check] gaussian weights: w(-1)=0.307801329123 w(0)=0.384397341753  (2*w0+w1=1.000000000000)
+[case  7x5  ld=0.20 l2=6.0] loss=0.80400395 ref=0.80400395 |diff|=2.56e-09  max|g|=1.209e-01 max|refg|=1.209e-01 max|g-ref|=9.90e-09  max|fd-g|=1.21e-06
+[case 11x11 ld=0.20 l2=6.0] loss=0.95804717 ref=0.95804717 |diff|=1.38e-10  max|g|=3.340e-02 max|refg|=3.340e-02 max|g-ref|=4.49e-09  max|fd-g|=1.90e-07
+[case 13x9  ld=0.00 l2=0.0] loss=0.22945388 ref=0.22945388 |diff|=8.23e-11  max|g|=2.849e-03 max|refg|=2.849e-03 max|g-ref|=1.46e-11  max|fd-g|=3.68e-08
+[case  5x4  ld=0.50 l2=2.5] loss=0.53580656 ref=0.53580652 |diff|=3.52e-08  max|g|=9.823e-02 max|refg|=9.823e-02 max|g-ref|=1.64e-08  max|fd-g|=5.60e-07
+[case  1x1  ld=0.20 l2=6.0] loss=0.99417975 ref=0.99417982 |diff|=7.30e-08  max|g|=2.825e+00 max|refg|=2.825e+00 max|g-ref|=2.45e-08  max|fd-g|=6.22e-06
+[case  4x1  ld=0.20 l2=6.0] loss=1.32059883 ref=1.32059883 |diff|=3.77e-09  max|g|=9.885e-01 max|refg|=9.885e-01 max|g-ref|=5.75e-08  max|fd-g|=3.04e-06
+[check] identical images: loss=4.967e-10 ref=0.000e+00 max|g-refg|=5.96e-08
+ALL PASS (gradcheck_loss_up)
+./bin/upstream_check
+[plan] per-iteration mismatches vs upstream fixture: batch=0 res=0 deg=0 flags=0
+[plan] lr schedule max relative error vs upstream = 7.867e-08
+[batch] 5 cams (3x 64x48, 2x 80x60): 999 iterations sampled, bad=0, coverage=11111
+[batch] single-shape 3 cams: batch size mismatches=0 (expect 0)
+ALL PASS (upstream_check)
+./bin/structure_check
+[structure tensor] 40x48 golden: max_abs=1.67e-06 max_rel=3.49e-06 bad(>2e-5)=0
+[probe helpers] 27-bit mask semantics + 200 random (mask, kx, ky, kz) brute-force grid checks
+[freq stats] view_count=1 split_k=(2,2,1) eta=2.4001; probes seen=21 high=21 lossgrad_err=1.5e-05
+[structure event] clones=2 splits=8 structure_pruned=3 -> n=12 (child delta=0.4330)
+[probe split] center-only -> 1 child at parent; corner-only -> 1 child offset -0.5774; none -> 0 children
+[optimizer prune] lowest moment/(1-opacity)^2 removed; protected parent skipped; opacity<0.05 excluded
+STRUCTURE_CHECK PASS
+./bin/gradcheck
+--- seed=1234 N=1 sh=0 ssim_w=0.00 ---
+loss = 0.499181  (N=1, 40x30, params=3)
+mean           max_rel=5.482e-03  max_abs=6.245e-07  (checked=3)
+log_scale      max_rel=6.754e-04  max_abs=4.095e-07  (checked=3)
+quat           max_rel=5.209e-02  max_abs=7.719e-07  (checked=4)
+opacity_logit  max_rel=7.599e-05  max_abs=8.232e-08  (checked=1)
+f_dc           max_rel=4.856e-04  max_abs=2.284e-07  (checked=3)
+f_rest         (none)
+PASS (14 params checked)
+--- seed=7 N=2 sh=1 ssim_w=0.00 ---
+loss = 0.497065  (N=2, 40x30, params=6)
+mean           max_rel=4.703e-03  max_abs=1.393e-06  (checked=6)
+log_scale      max_rel=7.809e-04  max_abs=1.162e-06  (checked=6)
+quat           max_rel=5.447e-02  max_abs=1.194e-06  (checked=8)
+opacity_logit  max_rel=6.452e-04  max_abs=5.507e-07  (checked=2)
+f_dc           max_rel=8.321e-04  max_abs=2.385e-07  (checked=6)
+f_rest         max_rel=2.759e-03  max_abs=3.135e-07  (checked=18)
+PASS (46 params checked)
+--- seed=2026 N=3 sh=2 ssim_w=0.30 ---
+loss = 0.643809  (N=3, 40x30, params=9)
+mean           max_rel=2.627e-03  max_abs=2.728e-06  (checked=9)
+log_scale      max_rel=1.201e-02  max_abs=2.686e-06  (checked=9)
+quat           max_rel=4.234e-01  max_abs=3.809e-06  (checked=12)
+opacity_logit  max_rel=1.703e-03  max_abs=1.805e-06  (checked=3)
+f_dc           max_rel=2.016e-02  max_abs=2.783e-06  (checked=9)
+f_rest         max_rel=2.054e-01  max_abs=2.775e-06  (checked=72)
+PASS (114 params checked)
+--- seed=31337 N=4 sh=3 ssim_w=0.20 ---
+loss = 0.591749  (N=4, 40x30, params=12)
+mean           max_rel=5.019e-03  max_abs=2.565e-06  (checked=12)
+log_scale      max_rel=3.293e-02  max_abs=2.278e-06  (checked=12)
+quat           max_rel=1.627e-01  max_abs=1.892e-06  (checked=16)
+opacity_logit  max_rel=1.562e-03  max_abs=7.140e-07  (checked=4)
+f_dc           max_rel=1.448e-02  max_abs=1.100e-06  (checked=12)
+f_rest         max_rel=7.276e-01  max_abs=2.034e-06  (checked=180)
+PASS (236 params checked)
+--- seed=555 N=5 sh=3 ssim_w=0.00 ---
+loss = 0.493253  (N=5, 40x30, params=15)
+mean           max_rel=6.113e-03  max_abs=1.742e-06  (checked=15)
+log_scale      max_rel=2.111e-03  max_abs=8.641e-07  (checked=15)
+quat           max_rel=8.432e-02  max_abs=1.651e-06  (checked=20)
+opacity_logit  max_rel=4.639e-04  max_abs=5.200e-07  (checked=5)
+f_dc           max_rel=1.496e-03  max_abs=3.039e-07  (checked=15)
+f_rest         max_rel=6.941e-02  max_abs=5.915e-07  (checked=225)
+PASS (295 params checked)
+GRADCHECK PASS (5 cases)
+./bin/smoke_train
+target rendered
+[cpu] iter    0/250  cam  0  full loss = 0.084037  (n=6)
+[cpu] iter   50/250  cam  0  full loss = 0.012618  (n=6)
+[cpu] iter  100/250  cam  0  full loss = 0.007791  (n=6)
+[cpu] iter  150/250  cam  0  full loss = 0.005783  (n=6)
+[cpu] iter  200/250  cam  0  full loss = 0.004545  (n=6)
+[cpu] iter  249/250  cam  0  full loss = 0.004003  (n=6)
+smoke: first_loss=0.084037  last_loss=0.004081  iters=250  time=0.02s
+SMOKE PASS (loss dropped 95.1%)
+./bin/densify_check
+prune unit: before=4 after=2 pruned=2 (expect 4->2, 2)
+reset_opacity: n=2
+densify unit: before=3 after=5 cloned=0 split=2 pruned=0
+[unit] OK
+no-densify: last_loss=0.005113 gaussians=3->3
+densify   : last_loss=0.003108 gaussians=3->17 events=9 cloned=0 split=15 pruned=1
+densify gain: 39.2% lower loss than no-densify
+DENSIFY_CHECK PASS
+./bin/threads_equiv
+loss: 1t=0.593931161 4t=0.593931161 auto=0.593931161
+forward max abs diff: 4t=0.000e+00 auto=0.000e+00
+grads   max abs diff: 4t=6.985e-10 auto=6.985e-10
+THREADS_EQUIV PASS
+./bin/cuda_kernel_sim
+== production heuristics + L1/D-SSIM (smooth=0 ssim=0.30) ==
+  loss cpu=0.63515381 sim=0.63515381 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+== smooth mode, L1 only (smooth=1 ssim=0.00) ==
+  loss cpu=0.47917247 sim=0.47917247 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+KERNEL_SIM PASS (CUDA kernel math == CPU reference)
+./bin/tile_check
+tile grid: 5x4 tiles (20), entries 7.05/tile, valid gaussians 48
+tile invariants: PASS
+forward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+backward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+threads 4 vs 1 (tiled): forward=0.000e+00  mean-grad=6.985e-09  PASS
+smooth mode fallback: max_abs=0.000e+00  PASS
+TILE_CHECK PASS
+./bin/tile_kernel_sim
+== tiled CUDA kernels (CPU-sim) vs tiled CPU backend ==
+  loss cpu=0.58909737 sim=0.58909737 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS (bitwise)
+TILE_KERNEL_SIM PASS (tiled CUDA kernel math == tiled CPU backend)
+./bin/ply_check
+ok  : write deg0
+ok  : read deg0
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : write deg3
+ok  : read deg3
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : shuffled 3DGS-style PLY parsed (deg inferred = 1)
+ok  : shuffled: mean mapped by name
+ok  : shuffled: opacity mapped by name
+ok  : shuffled: f_rest mapped by name
+ok  : truncate_sh deg3->deg1 re-packs channel-major bands
+ok  : truncate_sh no-op when new_deg >= current
+PLY_CHECK PASS
+exit=0
+
+################ 3) 新增 tests/structure_check.cpp（v0.5 结构致密化单测） ################
+./bin/structure_check
+[structure tensor] 40x48 golden: max_abs=1.67e-06 max_rel=3.49e-06 bad(>2e-5)=0
+[probe helpers] 27-bit mask semantics + 200 random (mask, kx, ky, kz) brute-force grid checks
+[freq stats] view_count=1 split_k=(2,2,1) eta=2.4001; probes seen=21 high=21 lossgrad_err=1.5e-05
+[structure event] clones=2 splits=8 structure_pruned=3 -> n=12 (child delta=0.4330)
+[probe split] center-only -> 1 child at parent; corner-only -> 1 child offset -0.5774; none -> 0 children
+[optimizer prune] lowest moment/(1-opacity)^2 removed; protected parent skipped; opacity<0.05 excluded
+STRUCTURE_CHECK PASS
+
+覆盖内容（6 组）:
+ 1) 结构张量 golden 对照 tests/fixtures/st_golden_40x48.bin（sha256 9534f6b5e88798fc088413cde22a9a337eb06bb03b5b60c984c1cd882a3ff9bf）:
+    40x48 随机图 + 独立 numpy 参考实现（/tmp/st_ref.py，与 upstream structure_tensor_kernels.cu 公式一致）:
+    max_abs=1.67e-06, max_rel=3.49e-06（阈值 2e-5）；采样辅助 st_sample_frequency 越界=1e-5、整数坐标精确；pixel_gradient_scale 8/2/1。
+ 2) probe 辅助函数: probe_keep_bits 手工用例（全 27 格保留 / raw=0.5 不保留 / 仅 3、13 格 / loss 比 0.7 过滤 / 全 seen=0）；
+    kept_child_count 与 kept_cell_flat 对 200 组随机 (27-bit mask, kx,ky,kz 取 1..7) 与“暴力枚举 (ix,iy,iz) 按轴分区 [ix<k/2, 中间(奇 k), 其余] 过滤后 row-major 顺序”逐项一致；满 mask 时 flat==r。
+ 3) frequency stats 单视图公式手算对照（W=16,H=12, pgs=1; full_cam 64x48 tan=0.5 -> fx=64,fy=48; st 常量 0.25 -> inv_wl=0.25+1e-5）:
+    测试内独立重算 pcg_hash / hash_normal2 / cov Cholesky 采样 / J00,J02,J11,J12 / a2[j] / split_k=(2,2,1) / eta_max=2.4001 / probe 27 格 seen=21 high=21 /
+    lossgrad = |d_out| 双线性(零填充) * pgs_view * grad_scale(=128)，误差 1.5e-05；
+    三个 inactive 条件（hit 无 bit1、|m2d*pgs|^2 <= (0.1*structure_grad_threshold)^2、opacity<=0.4）均不计数。
+ 4) structure 事件（clone + grid split + prune + cap + 清零）: 5 高斯合成场景，
+    i=0 clone(high_ratio_and_grad), i=4 clone(clone_grad_high), i=1 abs_high -> k=(2,2,2) 8 children（±sqrt(12)*0.5*0.5/2 = ±0.4330，log_scale -= log2，继承 dc/quat/opacity/rot）,
+    i=2 low_ratio prune, i=3 未可见 prune；split 父节点被替换（parents_with_children drop），clone 保留父节点；
+    live 15 -> 12（clones=2, children=8, structure_pruned=3），Adam 全清，densify stats 与 freq/probe 全部清零并 resize 到 12。
+ 5) probe-gated grid split（split_k=(3,3,3)）: 仅 center pid=13 保留 -> 1 child 位于 parent 正位（scale=log0.5-log3）；
+    仅 pid=0 保留 -> 1 child 偏移 -sqrt(12)*0.5/3 = -0.5774；无 probe 格保留 -> 不 split，父节点保持原样。
+ 6) optimizer prune（fraction 0.25, n=4 -> max_remove=1）: 最低 moment/(1-opacity)^2 被删；protected（split 候选）即使 moment 最小也不被删；
+    opacity 0.03（<0.05）不可被 optimizer prune 选中（随后由 structure prune_min_opacity 删除）。
+
+################ 4) --algo upstream 1000 步（v0.5 结构致密化开启，4 线程，CPU 瓦片后端） ################
+$ ./bin/igs-native train --data /tmp/igs_scene --output /tmp/igs_out_up1000_v05_final --algo upstream --threads 4 --log-every 100
+[cpu|upstream] iter  100/999  16x12  batch 3  sh 0  loss = 0.167855  n=1798 max_scale=19.13 max|xyz|=10.63
+[cpu|upstream] iter  120 event L: n 1798 -> 1845  (split 110, pruned 63, capped 0)
+[cpu|upstream] iter  160 event L: n 1845 -> 1916  (split 115, pruned 44, capped 0)
+[cpu|upstream] iter  200/999  16x12  batch 3  sh 1  loss = 0.030451  n=1916 max_scale=42.6 max|xyz|=25.35
+[cpu|upstream] iter  200 event S: n 1916 -> 601  (split 0, pruned 1654, capped 419)
+[cpu|upstream]   structure: clones 0, grid-split children 339, structure-pruned 1654 (optimizer 479, capped 419)
+[cpu|upstream] iter  240 event L: n 601 -> 734  (split 133, pruned 0, capped 0)
+[cpu|upstream] iter  250 event R: n 734 -> 734  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  280 event L: n 734 -> 853  (split 119, pruned 0, capped 0)
+[cpu|upstream] iter  300/999  16x12  batch 3  sh 1  loss = 0.010293  n=853 max_scale=79.99 max|xyz|=55.78
+[cpu|upstream] iter  320 event L: n 853 -> 913  (split 62, pruned 2, capped 0)
+[cpu|upstream] iter  360 event L: n 913 -> 947  (split 34, pruned 0, capped 0)
+[cpu|upstream] iter  400/999  32x24  batch 3  sh 2  loss = 0.065523  n=947 max_scale=56.97 max|xyz|=93.5
+[cpu|upstream] iter  400 event S: n 947 -> 735  (split 0, pruned 452, capped 438)
+[cpu|upstream]   structure: clones 0, grid-split children 240, structure-pruned 452 (optimizer 236, capped 438)
+[cpu|upstream] iter  440 event L: n 735 -> 1153  (split 418, pruned 0, capped 0)
+[cpu|upstream] iter  450 event R: n 1153 -> 1153  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  480 event L: n 1153 -> 1541  (split 388, pruned 0, capped 0)
+[cpu|upstream] iter  500/999  32x24  batch 3  sh 2  loss = 0.011322  n=1541 max_scale=39.89 max|xyz|=59.56
+[cpu|upstream] iter  500 event P: n 1541 -> 1469  (split 0, pruned 72, capped 0)
+[cpu|upstream] iter  520 event L: n 1469 -> 1957  (split 488, pruned 0, capped 0)
+[cpu|upstream] iter  560 event L: n 1957 -> 2316  (split 359, pruned 0, capped 0)
+[cpu|upstream] iter  600/999  64x48  batch 3  sh 3  loss = 0.070304  n=2316 max_scale=39.89 max|xyz|=59.56
+[cpu|upstream] iter  600 event S: n 2316 -> 1688  (split 0, pruned 833, capped 644)
+[cpu|upstream]   structure: clones 0, grid-split children 205, structure-pruned 833 (optimizer 579, capped 644)
+[cpu|upstream] iter  640 event L: n 1688 -> 3283  (split 1595, pruned 0, capped 0)
+[cpu|upstream] iter  650 event R: n 3283 -> 3283  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  680 event L: n 3283 -> 6111  (split 2828, pruned 0, capped 0)
+[cpu|upstream] iter  700/999  64x48  batch 3  sh 3  loss = 0.039554  n=6111 max_scale=8.123 max|xyz|=59.31
+[cpu|upstream] iter  750 event P: n 6111 -> 4973  (split 0, pruned 1138, capped 0)
+[cpu|upstream] iter  800/999  64x48  batch 2  sh 3  loss = 0.019134  n=4973 max_scale=10.39 max|xyz|=59.31
+[cpu|upstream] iter  900/999  64x48  batch 2  sh 3  loss = 0.013768  n=4973 max_scale=11.96 max|xyz|=59.31
+[cpu|upstream] iter  999/999  64x48  batch 2  sh 3  loss = 0.012302  n=4973 max_scale=11.94 max|xyz|=59.31
+[done] iters=999  first_loss=0.730435  last_loss=0.011247  gaussians=4973  time=32.36s
+[saved] /tmp/igs_out_up1000_v05_final/point_cloud.ply
+[saved] /tmp/igs_out_up1000_v05_final/result.json
+$ ./bin/igs-native eval --ply /tmp/igs_out_up1000_v05_final/point_cloud.ply --data /tmp/igs_scene --threads 4
+[eval] ply=/tmp/igs_out_up1000_v05_final/point_cloud.ply (4973 gaussians, SH deg 3)  scene=/tmp/igs_scene  images=3  backend=cpu
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  39.755    0.9888    0.0076
+    1  frame_0002.jpg                  40.131    0.9905    0.0068
+    2  frame_0003.jpg                  39.894    0.9892    0.0073
+[eval] mean  PSNR=39.927  SSIM=0.9895  L1=0.0072  (over 3 images)
+$ ./bin/igs-native render --ply /tmp/igs_out_up1000_v05_final/point_cloud.ply --data /tmp/igs_scene --image 0 --output /tmp/igs_out_up1000_v05_final/render0.ppm
+[render] ply=/tmp/igs_out_up1000_v05_final/point_cloud.ply (4973 gaussians, SH deg 3)  camera 0 (frame_0001.jpg) 64x48  backend=cpu -> /tmp/igs_out_up1000_v05_final/render0.ppm
+point_cloud.ply sha256 = 781d9ee446b47d22109004f4dbda1fecbfcec5d87c636b81c24d84e323cc62a9  (1175103 B)
+
+result.json（v0.5）:
+{
+  "version": "0.5.0",
+  "backend": "cpu",
+  "algo": "upstream",
+  "torch_free": true,
+  "init": "colmap-upstream(bbox)",
+  "sh_degree": 3,
+  "ssim_weight": 0.200,
+  "warmup_iters": 0,
+  "threads": 4,
+  "densify": false,
+  "gaussians_initial": 1736,
+  "gaussians": 4973,
+  "densify_cloned": 0,
+  "densify_split": 6732,
+  "densify_pruned": 4279,
+  "images_used": 3,
+  "images_skipped": 0,
+  "iterations": 999,
+  "first_loss": 0.73043485,
+  "last_loss": 0.01124740,
+  "seconds": 32.358,
+  "upstream": {"scene_radius": 2.436816, "long_axis_splits": 6732, "structure_events": 3, "resets": 3, "prune_events": 5, "capped": 1501, "structure_clones": 0, "structure_splits": 784, "structure_pruned": 2939, "optimizer_pruned": 1294}
+}
+
+确定性: 两次独立 1000 步运行输出 point_cloud.ply sha256 相同: 781d9ee446b47d22109004f4dbda1fecbfcec5d87c636b81c24d84e323cc62a9 == 781d9ee446b47d22109004f4dbda1fecbfcec5d87c636b81c24d84e323cc62a9
+
+################ 5) 250 步冒烟 ################
+$ ./bin/igs-native train --data /tmp/igs_scene --output /tmp/igs_out_v05q2 --algo upstream --threads 4 --iterations 250 --log-every 50
+  ... （日志节选）
+[cpu|upstream] iter  200 event S: n 1904 -> 568  (split 0, pruned 1619, capped 398)
+[cpu|upstream]   structure: clones 0, grid-split children 283, structure-pruned 1619 (optimizer 476, capped 398)
+[cpu|upstream] iter  249/249  16x12  batch 3  sh 1  loss = 0.262652  n=719 max_scale=14.94 max|xyz|=21.37
+[done] iters=249  first_loss=0.730435  last_loss=0.311750  gaussians=719  time=2.00s
+
+################ 6) 基线: --structure-disable（结构事件退化为 cap+prune，仅统计口径带 v0.5 修正） ################
+$ ./bin/igs-native train --data /tmp/igs_scene --output /tmp/igs_out_v05_nostruct --algo upstream --threads 4 --log-every 200 --structure-disable
+[cpu|upstream] iter  200 event S: n 1916 -> 364  (split 0, pruned 1552, capped 220)
+[cpu|upstream] iter  400 event S: n 751 -> 477  (split 0, pruned 274, capped 273)
+[cpu|upstream] iter  600 event S: n 2154 -> 1453  (split 0, pruned 701, capped 494)
+[done] iters=999  first_loss=0.730435  last_loss=0.013550  gaussians=4556  time=31.38s
+[eval] ply=/tmp/igs_out_v05_nostruct/point_cloud.ply (4556 gaussians, SH deg 3)  scene=/tmp/igs_scene  images=3  backend=cpu
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  38.879    0.9850    0.0085
+    1  frame_0002.jpg                  39.398    0.9864    0.0077
+    2  frame_0003.jpg                  39.075    0.9827    0.0081
+[eval] mean  PSNR=39.118  SSIM=0.9847  L1=0.0081  (over 3 images)
+point_cloud.ply sha256 = f58978912a1dc6720ffd0cdb8dcf58ef36322b33a184f9e027c2298abc87ec23
+
+################ 7) 与 v0.4.0 对照 ################
+| 项目 | v0.4.0（无结构致密化） | v0.5.0（结构致密化） |
+| 时间 (1000 步, 4 线程 CPU) | 34.5 s | 32.4 s |
+| loss first -> last | 0.730435 -> 0.012672 | 0.730435 -> 0.011247 |
+| 高斯数（初始 1736） | 4344 | 4973 |
+| max_scale | 135 | 11.94 |
+| eval PSNR / SSIM / L1 | 39.334 / 0.9856 / 0.0080 | 39.927 / 0.9895 / 0.0072 |
+| 结构事件 S @200/400/600 | 仅 cap+prune（stub） | children 339/240/205，structure-pruned 1654/452/833，optimizer-pruned 479/236/579，capped 419/438/644 |
+
+说明（如实）:
+ - clones 恒为 0: dense_extent_threshold = percent_dense(0.001) * scene_radius(2.4368) = 0.00244，而本合成场景初始 3-NN scale 约 0.05 >> 阈值，
+   所有高斯都走 “large” 分支（只 split 不 clone）；upstream 在同一场景下同阈值同判定，属场景尺度所致，并非 clone 路径未生效
+   （structure_check 第 4 组用手工 scale=0.05 < 0.1 覆盖两条 clone 路径）。
+ - freq/probe 统计: v0.5 起每视图梯度统计只对可见高斯（hit bit0）累加并乘 pixel_gradient_scale(W*H)（v0.4 未乘、计全部高斯），
+   与 upstream AddDensificationStats(grads * pixelGradientScale) 对齐；hit bit1 = max T_before > freq_transmittance_threshold(0.9) 由光栅器反向循环写入。
+ - probe 门控生效在合成场景上体现为 children 数 < kx*ky*kz（如 600 步 205 children）。
+
+################ 8) v0.5 已知偏差 / 仍未移植（如实） ################
+ - 浮点精度: fp16/定量描述未移植，全 float32；优化器矩未量化（无 quantized moments / sparse Adam）。
+ - PRNG: 相机 batch 用 std::mt19937 序列（与 Python torch.Generator 不同）-> freq_seed_hash 的序列不同
+   （公式/常数一致，seed 派生 = freq_seed_hash(seed ^ (iter*8 + batch_index))，pcgHash 混合）。
+ - survivors 保原 index 顺序（upstream 之后 Morton 排序）；split 网格溢出（k==65535 或 cells>INT_MAX）跳过该 parent 并记 structure_skipped_grid 警告
+   （upstream TORCH_CHECK）；capacity 超限跳过本次 densify 并记 structure_skipped_capacity 警告（upstream 扩容重试）。
+ - 未移植: λ_opacity_entropy=0.03（structure 窗口后）、λ_scale_reg=1e-7、EMA 0.98、sparse Adam、quantized moments、
+   upstream quantized PLY 读回、精确定向下采样（bilinear_aa 近似为面积平均 + 8bit 量化）。
+ - 结构参数已全部暴露为 CLI 选项；--structure-disable 复现 v0.4 行为。
+
+################ 9) 新增 CLI 选项（--algo upstream，共 23 个 + --structure-disable） ################
+--structure-disable   upstream: turn the structure-densify event into cap+prune only (v0.4 behaviour)
+  --structure-grad-threshold F       upstream: structure densify |mean dL/dmean2D| threshold (default 2e-4)
+  --structure-grad-abs-threshold F   upstream: |mean dL/dmean2D|_abs threshold for grid split (default 2e-4)
+  --percent-dense F     upstream: small/large split = F * scene radius (default 0.001; dense_extent_threshold)
+  --split-ratio-threshold F          upstream: eta_high / view_count threshold (default 0.8)
+  --split-ratio-grad-threshold F     upstream: |mean grad| for the high-frequency split path (default 1e-5)
+  --prune-ratio-threshold F          upstream: eta_low / view_count threshold (default 0.8)
+  --importance-score-threshold F     upstream: freq view_count > F to be 'important' (default 0.5)
+  --structure-child-scale-power F    upstream: child log_scale -= F * log(k) (default 1.0)
+  --structure-child-opacity-scale F  upstream: child opacity = parent * F (default 1.0 = unchanged)
+  --optimizer-prune-fraction F       upstream: fraction of gaussians pruned by optimizer score (default 0.25; 0=off)
+  --probe-radius F                   upstream: probe cell spacing in parent-sigma units (default 1.0)
+  --probe-split-ratio-threshold F    upstream: probe high-view ratio threshold (default 0.6; <=0 = probes off)
+  --probe-loss-ratio-threshold F     upstream: probe loss-gradient ratio threshold (default 0.7)
+  --freq-stats-interval N            upstream: freq stats collected every N iterations (default 20)
+  --freq-opacity-threshold F         upstream: active if opacity > F (default 0.4)
+  --freq-transmittance-threshold F   upstream: active if max T_before > F (default 0.9)
+  --eta-high-threshold F             upstream: eta > F -> high frequency (default 0.75)
+  --eta-low-threshold F              upstream: eta <= F -> low frequency (default 0.1)
+  --capacity N                       upstream: max gaussians for structure append (default 500000)
+  --structure-opacity-ceiling F      upstream: opacity cap after a structure event (default 0.8)
+  --structure-prune-min-opacity F    upstream: structure prune opacity threshold (default 0.05)
+  --percent-dense F     split if max scale > F * scene_extent, else clone (default 0.01)

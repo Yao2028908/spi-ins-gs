@@ -1,0 +1,48 @@
+name: build-exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: spgs.exe
+          - os: ubuntu-latest
+            artifact: spgs
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: python -m pip install "numpy>=1.24" "Pillow>=9.0" "opencv-python-headless>=4.5" pyinstaller
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --name spgs `
+            --paths "$PWD" `
+            --exclude-module tkinter --exclude-module matplotlib --exclude-module PyQt5 `
+            --exclude-module PySide6 --exclude-module IPython --exclude-module pytest `
+            --exclude-module scipy --exclude-module pandas `
+            --distpath dist --workpath build/pyinstaller --specpath build `
+            scripts/spgs_cli.py
+          dist\spgs.exe --version
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/build_exe.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spgs-${{ runner.os }}
+          path: |
+            dist/spgs.exe
+            dist/spgs
+            dist/spgs.pyz
+          if-no-files-found: error

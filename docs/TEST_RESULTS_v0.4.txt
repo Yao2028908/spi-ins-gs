@@ -1,0 +1,284 @@
+===== instantgs-native v0.4.0 (-–algo upstream 对齐原版 InstantGS e2a14b9) 验证真实输出 =====
+主机: Linux x86_64, 4 核 CPU, 无 GPU, 无 torch/conda/python 依赖
+编译器: g++ 11.4.0 (-O2 -std=c++17 -Wall -Wextra), nvcc 12.8.93 (sm_89)
+合成测试场景 /tmp/igs_scene: 64x48, 3 张环境图, COLMAP 200 点
+
+################ 1) 编译 ################
+$ make cpu     -> bin/igs-native     (0 warning)
+$ make cuda CUDA_HOME=.../cuda_build/cuda -> bin/igs-native-cuda (nvcc 12.8.93 sm_89, 0 warning; 本机无 GPU，运行期未验证)
+
+################ 2) make check（12 项）真实输出 ################
+./bin/sh_check
+degree 1: 4 coeffs, dY/ddir max_abs=1.58e-05 max_rel=3.24e-05
+degree 2: 9 coeffs, dY/ddir max_abs=3.80e-05 max_rel=4.57e-03
+degree 3: 16 coeffs, dY/ddir max_abs=7.40e-05 max_rel=9.83e-03
+SH_CHECK PASS (17400 derivative entries checked)
+./bin/gradcheck_loss
+dssim value: impl=0.89348987 ref=0.89348808 diff=1.79e-06
+dssim grad: checked=150 max_abs=1.43e-07 max_rel=1.20e-04
+combined d_img consistency max_abs=1.14e-09
+dssim(img==gt) = 7.347e-09 (expect ~0)
+GRADCHECK_LOSS PASS
+./bin/gradcheck_loss_up
+[check] gaussian weights: w(-1)=0.307801329123 w(0)=0.384397341753  (2*w0+w1=1.000000000000)
+[case  7x5  ld=0.20 l2=6.0] loss=0.80400395 ref=0.80400395 |diff|=2.56e-09  max|g|=1.209e-01 max|refg|=1.209e-01 max|g-ref|=9.90e-09  max|fd-g|=1.21e-06
+[case 11x11 ld=0.20 l2=6.0] loss=0.95804717 ref=0.95804717 |diff|=1.38e-10  max|g|=3.340e-02 max|refg|=3.340e-02 max|g-ref|=4.49e-09  max|fd-g|=1.90e-07
+[case 13x9  ld=0.00 l2=0.0] loss=0.22945388 ref=0.22945388 |diff|=8.23e-11  max|g|=2.849e-03 max|refg|=2.849e-03 max|g-ref|=1.46e-11  max|fd-g|=3.68e-08
+[case  5x4  ld=0.50 l2=2.5] loss=0.53580656 ref=0.53580652 |diff|=3.52e-08  max|g|=9.823e-02 max|refg|=9.823e-02 max|g-ref|=1.64e-08  max|fd-g|=5.60e-07
+[case  1x1  ld=0.20 l2=6.0] loss=0.99417975 ref=0.99417982 |diff|=7.30e-08  max|g|=2.825e+00 max|refg|=2.825e+00 max|g-ref|=2.45e-08  max|fd-g|=6.22e-06
+[case  4x1  ld=0.20 l2=6.0] loss=1.32059883 ref=1.32059883 |diff|=3.77e-09  max|g|=9.885e-01 max|refg|=9.885e-01 max|g-ref|=5.75e-08  max|fd-g|=3.04e-06
+[check] identical images: loss=4.967e-10 ref=0.000e+00 max|g-refg|=5.96e-08
+ALL PASS (gradcheck_loss_up)
+./bin/upstream_check
+[plan] per-iteration mismatches vs upstream fixture: batch=0 res=0 deg=0 flags=0
+[plan] lr schedule max relative error vs upstream = 7.867e-08
+[batch] 5 cams (3x 64x48, 2x 80x60): 999 iterations sampled, bad=0, coverage=11111
+[batch] single-shape 3 cams: batch size mismatches=0 (expect 0)
+ALL PASS (upstream_check)
+./bin/gradcheck
+--- seed=1234 N=1 sh=0 ssim_w=0.00 ---
+loss = 0.499181  (N=1, 40x30, params=3)
+mean           max_rel=5.482e-03  max_abs=6.245e-07  (checked=3)
+log_scale      max_rel=6.754e-04  max_abs=4.095e-07  (checked=3)
+quat           max_rel=5.209e-02  max_abs=7.719e-07  (checked=4)
+opacity_logit  max_rel=7.599e-05  max_abs=8.232e-08  (checked=1)
+f_dc           max_rel=4.856e-04  max_abs=2.284e-07  (checked=3)
+f_rest         (none)
+PASS (14 params checked)
+--- seed=7 N=2 sh=1 ssim_w=0.00 ---
+loss = 0.497065  (N=2, 40x30, params=6)
+mean           max_rel=4.703e-03  max_abs=1.393e-06  (checked=6)
+log_scale      max_rel=7.809e-04  max_abs=1.162e-06  (checked=6)
+quat           max_rel=5.447e-02  max_abs=1.194e-06  (checked=8)
+opacity_logit  max_rel=6.452e-04  max_abs=5.507e-07  (checked=2)
+f_dc           max_rel=8.321e-04  max_abs=2.385e-07  (checked=6)
+f_rest         max_rel=2.759e-03  max_abs=3.135e-07  (checked=18)
+PASS (46 params checked)
+--- seed=2026 N=3 sh=2 ssim_w=0.30 ---
+loss = 0.643809  (N=3, 40x30, params=9)
+mean           max_rel=2.627e-03  max_abs=2.728e-06  (checked=9)
+log_scale      max_rel=1.201e-02  max_abs=2.686e-06  (checked=9)
+quat           max_rel=4.234e-01  max_abs=3.809e-06  (checked=12)
+opacity_logit  max_rel=1.703e-03  max_abs=1.805e-06  (checked=3)
+f_dc           max_rel=2.016e-02  max_abs=2.783e-06  (checked=9)
+f_rest         max_rel=2.054e-01  max_abs=2.775e-06  (checked=72)
+PASS (114 params checked)
+--- seed=31337 N=4 sh=3 ssim_w=0.20 ---
+loss = 0.591749  (N=4, 40x30, params=12)
+mean           max_rel=5.019e-03  max_abs=2.565e-06  (checked=12)
+log_scale      max_rel=3.293e-02  max_abs=2.278e-06  (checked=12)
+quat           max_rel=1.627e-01  max_abs=1.892e-06  (checked=16)
+opacity_logit  max_rel=1.562e-03  max_abs=7.140e-07  (checked=4)
+f_dc           max_rel=1.448e-02  max_abs=1.100e-06  (checked=12)
+f_rest         max_rel=7.276e-01  max_abs=2.034e-06  (checked=180)
+PASS (236 params checked)
+--- seed=555 N=5 sh=3 ssim_w=0.00 ---
+loss = 0.493253  (N=5, 40x30, params=15)
+mean           max_rel=6.113e-03  max_abs=1.742e-06  (checked=15)
+log_scale      max_rel=2.111e-03  max_abs=8.641e-07  (checked=15)
+quat           max_rel=8.432e-02  max_abs=1.651e-06  (checked=20)
+opacity_logit  max_rel=4.639e-04  max_abs=5.200e-07  (checked=5)
+f_dc           max_rel=1.496e-03  max_abs=3.039e-07  (checked=15)
+f_rest         max_rel=6.941e-02  max_abs=5.915e-07  (checked=225)
+PASS (295 params checked)
+GRADCHECK PASS (5 cases)
+./bin/smoke_train
+target rendered
+[cpu] iter    0/250  cam  0  full loss = 0.084037  (n=6)
+[cpu] iter   50/250  cam  0  full loss = 0.012618  (n=6)
+[cpu] iter  100/250  cam  0  full loss = 0.007791  (n=6)
+[cpu] iter  150/250  cam  0  full loss = 0.005783  (n=6)
+[cpu] iter  200/250  cam  0  full loss = 0.004545  (n=6)
+[cpu] iter  249/250  cam  0  full loss = 0.004003  (n=6)
+smoke: first_loss=0.084037  last_loss=0.004081  iters=250  time=0.02s
+SMOKE PASS (loss dropped 95.1%)
+./bin/densify_check
+prune unit: before=4 after=2 pruned=2 (expect 4->2, 2)
+reset_opacity: n=2
+densify unit: before=3 after=5 cloned=0 split=2 pruned=0
+[unit] OK
+no-densify: last_loss=0.005113 gaussians=3->3
+densify   : last_loss=0.003108 gaussians=3->17 events=9 cloned=0 split=15 pruned=1
+densify gain: 39.2% lower loss than no-densify
+DENSIFY_CHECK PASS
+./bin/threads_equiv
+loss: 1t=0.593931161 4t=0.593931161 auto=0.593931161
+forward max abs diff: 4t=0.000e+00 auto=0.000e+00
+grads   max abs diff: 4t=6.985e-10 auto=6.985e-10
+THREADS_EQUIV PASS
+./bin/cuda_kernel_sim
+== production heuristics + L1/D-SSIM (smooth=0 ssim=0.30) ==
+  loss cpu=0.63515381 sim=0.63515381 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+== smooth mode, L1 only (smooth=1 ssim=0.00) ==
+  loss cpu=0.47917247 sim=0.47917247 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS
+KERNEL_SIM PASS (CUDA kernel math == CPU reference)
+./bin/tile_check
+tile grid: 5x4 tiles (20), entries 7.05/tile, valid gaussians 48
+tile invariants: PASS
+forward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+backward tiled vs ref: max_abs=0.000e+00  PASS (bitwise)
+threads 4 vs 1 (tiled): forward=0.000e+00  mean-grad=6.985e-09  PASS
+smooth mode fallback: max_abs=0.000e+00  PASS
+TILE_CHECK PASS
+./bin/tile_kernel_sim
+== tiled CUDA kernels (CPU-sim) vs tiled CPU backend ==
+  loss cpu=0.58909737 sim=0.58909737 diff=0.000e+00
+  image max abs diff = 0.000e+00
+    mean        max_abs=0.000e+00
+    log_scale   max_abs=0.000e+00
+    quat        max_abs=0.000e+00
+    opacity     max_abs=0.000e+00
+    f_dc        max_abs=0.000e+00
+    f_rest      max_abs=0.000e+00
+  -> PASS (bitwise)
+TILE_KERNEL_SIM PASS (tiled CUDA kernel math == tiled CPU backend)
+./bin/ply_check
+ok  : write deg0
+ok  : read deg0
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : write deg3
+ok  : read deg3
+ok  : n / sh_degree
+ok  : mean bitwise
+ok  : log_scale bitwise
+ok  : f_dc bitwise
+ok  : opacity bitwise
+ok  : f_rest bitwise
+ok  : quat (normalized)
+ok  : shuffled 3DGS-style PLY parsed (deg inferred = 1)
+ok  : shuffled: mean mapped by name
+ok  : shuffled: opacity mapped by name
+ok  : shuffled: f_rest mapped by name
+ok  : truncate_sh deg3->deg1 re-packs channel-major bands
+ok  : truncate_sh no-op when new_deg >= current
+PLY_CHECK PASS
+
+real	0m55.688s
+user	0m43.654s
+sys	0m6.304s
+
+################ 3) --algo upstream 默认参数 1000 步（4 线程） ################
+$ ./bin/igs-native train --data /tmp/igs_scene --output /tmp/igs_out_up1000 --algo upstream --threads 4 --log-every 100 --render
+[upstream] InstantGS-aligned training: N=1000 iters (loop 1..999), scene_radius=2.4368, cams=3
+[cpu|upstream] iter   80 event L: n 1736 -> 1798  (split 83, pruned 21, capped 0)
+[cpu|upstream] iter  100/999  16x12  batch 3  sh 0  loss = 0.167855  n=1798 max_scale=19.13 max|xyz|=10.63
+[cpu|upstream] iter  120 event L: n 1798 -> 1845  (split 110, pruned 63, capped 0)
+[cpu|upstream] iter  160 event L: n 1845 -> 1916  (split 115, pruned 44, capped 0)
+[cpu|upstream] iter  200/999  16x12  batch 3  sh 1  loss = 0.030451  n=1916 max_scale=42.6 max|xyz|=25.35
+[cpu|upstream] iter  200 event S: n 1916 -> 1425  (split 0, pruned 491, capped 457)
+[cpu|upstream] iter  240 event L: n 1425 -> 1523  (split 98, pruned 0, capped 0)
+[cpu|upstream] iter  250 event R: n 1523 -> 1523  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  280 event L: n 1523 -> 1642  (split 120, pruned 1, capped 0)
+[cpu|upstream] iter  300/999  16x12  batch 3  sh 1  loss = 0.012679  n=1642 max_scale=127.1 max|xyz|=66.38
+[cpu|upstream] iter  320 event L: n 1642 -> 1730  (split 91, pruned 3, capped 0)
+[cpu|upstream] iter  360 event L: n 1730 -> 1782  (split 53, pruned 1, capped 0)
+[cpu|upstream] iter  400/999  32x24  batch 3  sh 2  loss = 0.054624  n=1782 max_scale=202.4 max|xyz|=66.38
+[cpu|upstream] iter  400 event S: n 1782 -> 1124  (split 0, pruned 658, capped 628)
+[cpu|upstream] iter  440 event L: n 1124 -> 1495  (split 371, pruned 0, capped 0)
+[cpu|upstream] iter  450 event R: n 1495 -> 1495  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  480 event L: n 1495 -> 1691  (split 196, pruned 0, capped 0)
+[cpu|upstream] iter  500/999  32x24  batch 3  sh 2  loss = 0.010943  n=1691 max_scale=135 max|xyz|=199.4
+[cpu|upstream] iter  500 event P: n 1691 -> 1618  (split 0, pruned 73, capped 0)
+[cpu|upstream] iter  520 event L: n 1618 -> 1919  (split 301, pruned 0, capped 0)
+[cpu|upstream] iter  560 event L: n 1919 -> 2105  (split 186, pruned 0, capped 0)
+[cpu|upstream] iter  600/999  64x48  batch 3  sh 3  loss = 0.067865  n=2105 max_scale=135 max|xyz|=199.4
+[cpu|upstream] iter  600 event S: n 2105 -> 2048  (split 0, pruned 57, capped 934)
+[cpu|upstream] iter  640 event L: n 2048 -> 3546  (split 1498, pruned 0, capped 0)
+[cpu|upstream] iter  650 event R: n 3546 -> 3546  (split 0, pruned 0, capped 0)
+[cpu|upstream] iter  680 event L: n 3546 -> 4974  (split 1428, pruned 0, capped 0)
+[cpu|upstream] iter  700/999  64x48  batch 3  sh 3  loss = 0.036810  n=4974 max_scale=135 max|xyz|=199.4
+[cpu|upstream] iter  750 event P: n 4974 -> 4344  (split 0, pruned 630, capped 0)
+[cpu|upstream] iter  800/999  64x48  batch 2  sh 3  loss = 0.018384  n=4344 max_scale=135 max|xyz|=199.4
+[cpu|upstream] iter  900/999  64x48  batch 2  sh 3  loss = 0.015677  n=4344 max_scale=135 max|xyz|=199.4
+[cpu|upstream] iter  999/999  64x48  batch 2  sh 3  loss = 0.013046  n=4344 max_scale=135 max|xyz|=199.4
+[done] iters=999  first_loss=0.730435  last_loss=0.012672  gaussians=4344  time=34.55s
+result.json:
+{
+  "version": "0.4.0",
+  "backend": "cpu",
+  "algo": "upstream",
+  "torch_free": true,
+  "init": "colmap-upstream(bbox)",
+  "sh_degree": 3,
+  "ssim_weight": 0.2,
+  "warmup_iters": 0,
+  "threads": 4,
+  "densify": false,
+  "gaussians_initial": 1736,
+  "gaussians": 4344,
+  "densify_cloned": 0,
+  "densify_split": 4650,
+  "densify_pruned": 2042,
+  "images_used": 3,
+  "images_skipped": 0,
+  "iterations": 999,
+  "first_loss": 0.73043485,
+  "last_loss": 0.01267176,
+  "seconds": 34.555,
+  "upstream": {
+    "scene_radius": 2.436816,
+    "long_axis_splits": 4650,
+    "structure_events": 3,
+    "resets": 3,
+    "prune_events": 5,
+    "capped": 2019
+  }
+}
+$ ./bin/igs-native eval --ply /tmp/igs_out_up1000/point_cloud.ply --data /tmp/igs_scene --threads 4
+  idx  name                              PSNR      SSIM        L1
+    0  frame_0001.jpg                  38.203    0.9855    0.0094
+    1  frame_0002.jpg                  40.326    0.9881    0.0069
+    2  frame_0003.jpg                  39.473    0.9832    0.0077
+[eval] mean  PSNR=39.334  SSIM=0.9856  L1=0.0080  (over 3 images)
+（连续两次运行，n/loss/PSNR 完全一致：确定性）
+
+################ 4) --algo upstream --max-scale 2（可选安全钳制，默认关） ################
+$ ./bin/igs-native train --data /tmp/igs_scene --output /tmp/igs_out_up_ms2 --algo upstream --threads 4 --log-every 200 --max-scale 2
+[cpu|upstream] iter  200/999  16x12  batch 3  sh 1  loss = 0.024592  n=1945 max_scale=2 max|xyz|=5.574
+[cpu|upstream] iter  400/999  32x24  batch 3  sh 2  loss = 0.055982  n=1798 max_scale=2 max|xyz|=5.575
+[cpu|upstream] iter  600/999  64x48  batch 3  sh 3  loss = 0.066716  n=2044 max_scale=2 max|xyz|=6.008
+[cpu|upstream] iter  800/999  64x48  batch 2  sh 3  loss = 0.020935  n=3974 max_scale=2 max|xyz|=7.448
+[cpu|upstream] iter  999/999  64x48  batch 2  sh 3  loss = 0.014586  n=3974 max_scale=2 max|xyz|=7.445
+[done] iters=999  first_loss=0.730435  last_loss=0.015166  gaussians=3974  time=34.78s
+[eval] mean  PSNR=38.517  SSIM=0.9807  L1=0.0087  (over 3 images)
+result.json upstream 字段: {"scene_radius": 2.436816, "long_axis_splits": 4091, "structure_events": 3, "resets": 3, "prune_events": 5, "capped": 2153}
+结论: 开启后无 runaway（max|xyz| 7.4、scale<=2），PSNR 比默认低 0.8 dB；默认关闭以保持和 upstream 一致。
+
+################ 5) native 模式回归（与 v0.3 二进制逐字节对照） ################
+命令: train --iterations 300 --sh-degree 3 --ssim-weight 0.2 --warmup-iters 60 --densify --densify-from 60 --densify-until 250 --densify-interval 50 --threads 4
+v0.4.0: first_loss=0.357791  last_loss=0.133541  gaussians=206 (split 104 / prune 98)  0.89 s
+v0.3.0: first_loss=0.357791  last_loss=0.133541  gaussians=206                         0.90 s
+sha256(point_cloud.ply): v0.4.0 cedad99e...ec03 == v0.3.0 cedad99e...ec03  -> 逐字节相同（native 路径无回归）
+
+################ 6) 已知与 upstream 的非逐位差异（如实） ################
+- 3x3 SSIM / L2 loss、SH/res/batch 日程、指数 lr、逐元素 Adam(0.6/0.9985)、3-NN+bbox 面初始化、
+  long-axis split / prune / opacity reset / structure cap：已按 upstream 源码逐式移植（upstream_check 对照 fixture 全过）。
+- 未移植：structure-tensor/KNN/probe 致密化、frequency stats、λ_opacity_entropy=0.03、λ_scale_reg=1e-7、
+  EMA 0.98、sparse Adam、optimizer prune、内部 half/量化存储、PRNG 实现（mt19937 使用不同实现）。
+  因此不追求与 PyTorch 版逐位一致；量级与趋势一致。
+- 下采样：4x/2x 为面积平均 + 8bit 量化（upstream 为 bilinear_aa）。
+- 无结构致密化事件时，默认模式下部分高斯 scale/位置会 runaway（max_scale 135 / |xyz| 199，n=4344 中 scale>2 有 344 个）；
+  渲染质量不受影响（PSNR 39.33 / SSIM 0.9856），需要时可加 --max-scale F 钳制。
+- CUDA 版已用新代码重编（0 warning），但本机无 GPU，未做真机运行验证。
