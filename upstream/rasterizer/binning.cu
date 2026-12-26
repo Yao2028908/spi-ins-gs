@@ -622,7 +622,7 @@ void CudaRasterizer::loadTrainingKernels(int B, const LoadScratch& scratch)
 	constexpr const char* kLoad = "rasterizer kernel load";
 	loadKernels(kLoad, fillPrologueCUDA, identifyTileRangesAndRankTies, countTileBucketsCUDA<true>,
 		publishPairCountCUDA, bucketWorkOrderCUDA);
-	dispatchBatch<1>(B, [](auto b) {
+	dispatchBatch<1>(B, [kLoad](auto b) {  // MSVC: constexpr kLoad must be captured
 		constexpr int batch = decltype(b)::value;
 		constexpr int slots = tile_schedule::slotsFor<batch>();
 		loadKernels(kLoad, duplicateWithKeys<(batch > 1)>, tile_schedule::histogramCUDA<slots>,

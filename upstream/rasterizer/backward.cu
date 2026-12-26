@@ -845,7 +845,7 @@ void BACKWARD::loadTrainingKernels(int B, RenderVariant launched_variant)
 {
 	constexpr const char* kLoad = "backward kernel load";
 	loadKernels(kLoad, B > 1 ? renderKernel<true>(launched_variant) : renderKernel<false>(launched_variant));
-	dispatchBatch<1>(B, [](auto b) {
+	dispatchBatch<1>(B, [kLoad](auto b) {  // MSVC: constexpr kLoad must be captured
 		constexpr int batch = decltype(b)::value;
 		loadKernels(kLoad, zeroVisibleProjectedGradsCUDA<batch>);
 	});
