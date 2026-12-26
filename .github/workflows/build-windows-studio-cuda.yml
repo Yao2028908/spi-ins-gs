@@ -2,7 +2,7 @@ name: build-windows-studio-cuda
 # One-click cloud build of the UNIFIED Windows single-file studio with CUDA training:
 #   spirula.exe (GUI/SfM) + spgs.exe (glue) + igs-native.exe (Windows CUDA) + ffmpeg.exe
 # Push this repo to GitHub, add prebuilt spirula.exe/ffmpeg.exe (release tag "prebuilt"
-# or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.6.1.exe.
+# or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.6.0.exe.
 on:
   workflow_dispatch:
 jobs:
@@ -54,7 +54,7 @@ jobs:
           export PATH="/c/mingw64/bin:/mingw64/bin:$PATH"
           command -v x86_64-w64-mingw32-g++ || ls /c/mingw64/bin 2>/dev/null | head -20 || true
           cd spirula-instantgs
-          SPGS_BUNDLE_VERSION=0.6.1 \
+          SPGS_BUNDLE_VERSION=0.6.0 \
           SPIRULA_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/spirula.exe" \
           FFMPEG_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/ffmpeg.exe" \
           IGS_NATIVE_EXE="$GITHUB_WORKSPACE/bin/igs-native.exe" \
@@ -62,5 +62,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: spgs-studio-0.6.1-windows-cuda
-          path: spirula-instantgs/dist/spgs-studio-0.6.1.exe
+          name: spgs-studio-0.6.0-windows-cuda
+          path: spirula-instantgs/dist/spgs-studio-0.6.0.exe
