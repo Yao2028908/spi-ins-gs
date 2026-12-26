@@ -37,8 +37,9 @@ REM shadow headers under upstream_shim\win (math.h / features.h) rely on
 REM #include_next, which cl.exe rejects, so they must stay off the include path.
 set INC=-I"%UP%" -I"%SHIM%" -I"%SHIM%\win_msvc" -I"%ROOT%\src" -I"%CUDA_PATH%\include"
 set FI=/FI"%SHIM%\win_msvc\msvc_builtins.h"
-set HOSTCXX=/O2 /std:c++17 /EHsc /fp:precise
-set NVFLAGS=-O3 -std=c++17 --expt-relaxed-constexpr -Xcompiler "/O2 /std:c++17 /EHsc /fp:precise" %GENCODE% %DEFINES% %INC%
+REM C++20 is required: the verbatim upstream sources use designated initializers.
+set HOSTCXX=/O2 /std:c++20 /EHsc /fp:precise
+set NVFLAGS=-O3 -std=c++20 --expt-relaxed-constexpr -Xcompiler "/O2 /std:c++20 /EHsc /fp:precise" %GENCODE% %DEFINES% %INC%
 
 echo [1/3] nvcc compile upstream .cu + shim kernels ...
 for /r "%UP%" %%f in (*.cu) do (
@@ -54,7 +55,7 @@ cl /nologo %HOSTCXX% %DEFINES% %INC% %FI% /c "%ROOT%\src\upstream_main.cpp" /Fo"
 cl /nologo %HOSTCXX% %DEFINES% %INC% %FI% /c "%ROOT%\src\colmap_io.cpp" /Fo"%OUT%\colmap_io.obj" || exit /b 1
 
 echo [3/3] link (static cudart) ...
-%NVCC% -O3 -std=c++17 %GENCODE% -cudart static -Xcompiler "/O2" ^
+%NVCC% -O3 -std=c++20 %GENCODE% -cudart static -Xcompiler "/O2" ^
   "%OUT%\*.cu.obj" "%OUT%\*.cpp.obj" "%OUT%\upstream_main.obj" "%OUT%\colmap_io.obj" ^
   -o "%OUT%\igs-upstream.exe" -Xlinker "/STACK:8388608" || exit /b 1
 
