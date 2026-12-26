@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p prebuilt
           if [ ! -f prebuilt/spirula.exe ] || [ ! -f prebuilt/ffmpeg.exe ]; then
-            gh release download prebuilt -p spirula.exe -p ffmpeg.exe -D prebuilt --clobber
+            gh release download prebuilt --repo Yao2028908/spi-ins-gs --pattern spirula.exe --pattern ffmpeg.exe --dir prebuilt
           fi
           ls -l prebuilt
         env:
@@ -51,6 +51,8 @@ jobs:
       - name: Assemble unified single-file exe (SFX)
         shell: bash
         run: |
+          export PATH="/c/mingw64/bin:/mingw64/bin:$PATH"
+          command -v x86_64-w64-mingw32-g++ || ls /c/mingw64/bin 2>/dev/null | head -20 || true
           cd spirula-instantgs
           SPGS_BUNDLE_VERSION=0.6.0 \
           SPIRULA_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/spirula.exe" \
