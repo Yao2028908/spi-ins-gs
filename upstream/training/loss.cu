@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(kLossThreads) fusedssimCUDA(int H, int W, int 
 constexpr int kStripHeights[] = {64, 32, 16};
 constexpr long long kStripFillPercent[] = {70, 40};
 
-constexpr dim3 lossBlock() { return dim3(kLossThreads, 1, 1); }
+inline dim3 lossBlock() { return dim3(kLossThreads, 1, 1); }  // dim3 is not a literal type (MSVC/nvcc reject constexpr here)
 
 int residentBlocks() {
   static const int count = [] {
