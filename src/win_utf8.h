@@ -21,6 +21,14 @@
 #include <direct.h>
 #include <shellapi.h>
 
+// MSVC's <sys/stat.h> lacks the POSIX S_ISREG / S_ISDIR macros.
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+
 inline std::wstring igs_win_widen(const char* s) {
     if (!s || !*s) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
