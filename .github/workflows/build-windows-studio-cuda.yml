@@ -2,7 +2,7 @@ name: build-windows-studio-cuda
 # One-click cloud build of the UNIFIED Windows single-file studio with CUDA training:
 #   spirula.exe (GUI/SfM) + spgs.exe (glue) + igs-native.exe (Windows CUDA) + ffmpeg.exe
 # Push this repo to GitHub, add prebuilt spirula.exe/ffmpeg.exe (release tag "prebuilt"
-# or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.4.0.exe.
+# or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.6.0.exe.
 on:
   workflow_dispatch:
 jobs:
@@ -29,10 +29,13 @@ jobs:
           method: 'network'
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Build igs-native.exe (Windows CUDA, glue-compatible)
+      - name: Build igs-native.exe (Windows CUDA, verbatim InstantGS upstream core)
         shell: cmd
         run: |
-          call scripts\build_windows_native_cuda.bat
+          call scripts\build_windows_cuda.bat
+          if not exist bin mkdir bin
+          copy /Y build_win\igs-upstream.exe bin\igs-native.exe
+          dir build_win\igs-upstream.exe bin\igs-native.exe
 
       - name: Fetch prebuilt spirula.exe / ffmpeg.exe
         shell: bash
@@ -49,7 +52,7 @@ jobs:
         shell: bash
         run: |
           cd spirula-instantgs
-          SPGS_BUNDLE_VERSION=0.4.0 \
+          SPGS_BUNDLE_VERSION=0.6.0 \
           SPIRULA_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/spirula.exe" \
           FFMPEG_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/ffmpeg.exe" \
           IGS_NATIVE_EXE="$GITHUB_WORKSPACE/bin/igs-native.exe" \
@@ -57,5 +60,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: spgs-studio-0.4.0-windows-cuda
-          path: spirula-instantgs/dist/spgs-studio-0.4.0.exe
+          name: spgs-studio-0.6.0-windows-cuda
+          path: spirula-instantgs/dist/spgs-studio-0.6.0.exe

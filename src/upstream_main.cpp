@@ -385,11 +385,20 @@ static void pack_transforms(const CamSrc& cd, float view[16], float center[3], f
 }
 
 int main(int argc, char** argv) {
+    const auto t_wall0 = std::chrono::steady_clock::now();
     Opt opt;
     auto parse_list_int=[&](const std::string& v){ std::vector<int> r; size_t p=0; while(p<v.size()){ size_t q=v.find(',',p); r.push_back(std::atoi(v.substr(p,q-p).c_str())); if(q==std::string::npos)break; p=q+1;} return r; };
     for(int i=1;i<argc;i++){
         std::string a=argv[i]; auto next=[&]()->std::string{return i+1<argc?argv[++i]:"";};
-        if(a=="-s"||a=="--source") opt.source_path=next();
+        // ---- igs-native compat: spgs drives `train --data X --output Y --algo upstream ...`
+        if(a=="train") continue;
+        else if(a=="--data") opt.source_path=next();
+        else if(a=="--output") opt.model_path=next();
+        else if(a=="--algo"){ std::string v=next(); if(v!="upstream") fprintf(stderr,"[warn] --algo '%s' ignored (upstream core only)\n",v.c_str()); }
+        else if(a=="--threads") next();
+        else if(a=="--log-every") next();
+        else if(a=="--version"){ fprintf(stdout,"igs-native 0.6.0 (torch-free; verbatim InstantGS upstream core)\n"); return 0; }
+        else if(a=="-s"||a=="--source") opt.source_path=next();
         else if(a=="-m"||a=="--model") opt.model_path=next();
         else if(a=="--images") opt.images=next();
         else if(a=="--iterations") opt.iterations=std::atoi(next().c_str());
@@ -596,7 +605,11 @@ int main(int argc, char** argv) {
     if(!opt.bench){ system(("mkdir -p "+opt.model_path).c_str());
     std::string ply=opt.model_path+"/point_cloud.ply";
     save_ply(ply,state->parameters);
-    fprintf(stderr,"[save] %s\n",ply.c_str()); }
+    fprintf(stderr,"[save] %s\n",ply.c_str());
+    { const double secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_wall0).count();
+      const long long g=(long long)state->parameters.xyz.size(0);
+      FILE* rf=fopen((opt.model_path+"/result.json").c_str(),"wb");
+      if(rf){ fprintf(rf,"{\n  \"seconds\": %.3f,\n  \"train_step_seconds\": %.3f,\n  \"gaussians\": %lld,\n  \"iterations\": %d,\n  \"algo\": \"upstream\"\n}\n",secs,t_train,g,opt.iterations); fclose(rf); } } }
 
     // ---- render eval (PSNR on full-res views) ----
     if(!opt.bench){
