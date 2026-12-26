@@ -40,6 +40,7 @@ static int model_num_params(int model) {
         case 8: return 4;   // SIMPLE_RADIAL_FISHEYE
         case 9: return 5;   // RADIAL_FISHEYE
         case 10: return 12; // THIN_PRISM_FISHEYE
+        case 17: return 2;  // EQUIRECTANGULAR  (W, H) as written by Spirula
         default: return -1;
     }
 }
@@ -65,6 +66,11 @@ bool read_cameras_bin(const std::string& path, std::vector<ColmapCamera>& out, s
             c.fx = (float)params[0]; c.fy = (float)params[1]; c.cx = (float)params[2]; c.cy = (float)params[3];
         } else if (mid == 0) {   // SIMPLE_PINHOLE
             c.fx = c.fy = (float)params[0]; c.cx = (float)params[1]; c.cy = (float)params[2];
+        } else if (mid == 17) {  // EQUIRECTANGULAR: params are (W, H); the kernel derives all
+                                 // projection terms from width/height, so no focal is used.
+            c.fx = c.fy = 0.0f;
+            c.cx = (float)w * 0.5f;
+            c.cy = (float)h * 0.5f;
         } else {
             if (err) *err = "unsupported COLMAP camera model id " + std::to_string(mid) +
                             " (only PINHOLE=1 / SIMPLE_PINHOLE=0 supported; run `spgs adapt` to convert)";
