@@ -13,8 +13,14 @@
 // UTF-8/UTF-16: all paths handled as wide strings; argv is decoded from the wide command line.
 // No external DLLs, no runtime, no installer.
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <cctype>
 #include <direct.h>
 #include <shellapi.h>
 

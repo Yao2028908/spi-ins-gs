@@ -28,6 +28,7 @@ IGS_EXE="${IGS_NATIVE_EXE:-$ROOT/../instantgs-native/bin/igs-native.exe}"
 STUB="$ROOT/build/sfx/spgs-studio-stub.exe"
 MINGW="${MINGW:-x86_64-w64-mingw32-g++-posix}"
 command -v "$MINGW" >/dev/null 2>&1 || MINGW=g++
+PY="$(command -v python3 || command -v python)"
 
 for f in "$SPIRULA_EXE" "$FFMPEG_EXE" "$SPGS_EXE" "$IGS_EXE"; do
   [ -e "$f" ] || { echo "missing input: $f" >&2; exit 1; }
@@ -52,11 +53,11 @@ printf 'igs-native 0.5.0 (torch-free; C++17 CPU trainer, InstantGS e2a14b9 align
 printf '2026.12.15 (3b01378)\n' > "$STAGE/spirula.version"
 
 cp "$CACHE/ffmpeg_x/LICENSE.txt" "$STAGE/licenses/ffmpeg-LICENSE.txt" 2>/dev/null || true
-for f in LICENSE LICENSE.md COPYING; do [ -f "$ROOT/third_party/InstantGS/$f" ] && { cp "$ROOT/third_party/InstantGS/$f" "$STAGE/licenses/InstantGS-$f"; break; }; done
+for f in LICENSE LICENSE.md COPYING; do [ -f "$ROOT/third_party/InstantGS/$f" ] && { cp "$ROOT/third_party/InstantGS/$f" "$STAGE/licenses/InstantGS-$f"; break; }; done || true
 cp "$ROOT/LICENSE" "$STAGE/licenses/spgs-LICENSE.txt" 2>/dev/null || true
 cp "$ROOT/NOTICE.md" "$STAGE/licenses/NOTICE.md" 2>/dev/null || true
 [ -f "$ROOT/third_party/spirula-studio/LICENSE.md" ] && cp "$ROOT/third_party/spirula-studio/LICENSE.md" "$STAGE/licenses/spirula-LICENSE.md" || true
-cp "$ROOT/third_party/miniz/LICENSE" "$STAGE/licenses/miniz-LICENSE.txt"
+cp "$ROOT/third_party/miniz/LICENSE" "$STAGE/licenses/miniz-LICENSE.txt" || true
 cp "$ROOT/../instantgs-native/LICENSE" "$STAGE/licenses/instantgs-native-LICENSE" 2>/dev/null || true
 
 cat > "$STAGE/README.txt" <<'EOF'
@@ -84,12 +85,12 @@ du -sh "$STAGE" "$STAGE"/* | sort -h | tail -8
 
 echo "==> 3/4 zipping payload (zip -9)"
 rm -f "$ROOT/build/sfx/payload.zip"
-( cd "$STAGE" && if command -v zip >/dev/null 2>&1; then zip -9 -r -q "$ROOT/build/sfx/payload.zip" .; else python3 -c "import zipfile,os,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f),os.path.relpath(os.path.join(r,f),'.')) for r,_,fs in os.walk('.') for f in fs]; z.close()" "$ROOT/build/sfx/payload.zip"; fi )
+( cd "$STAGE" && if command -v zip >/dev/null 2>&1; then zip -9 -r -q "$ROOT/build/sfx/payload.zip" .; else "$PY" -c "import zipfile,os,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f),os.path.relpath(os.path.join(r,f),'.')) for r,_,fs in os.walk('.') for f in fs]; z.close()" "$ROOT/build/sfx/payload.zip"; fi )
 ls -lh "$ROOT/build/sfx/payload.zip"
 
 echo "==> 4/4 assembling SFX"
 cat "$STUB" "$ROOT/build/sfx/payload.zip" > "$OUT.tmp"
-python3 - "$ROOT/build/sfx/payload.zip" "$OUT.tmp" <<'PY'
+"$PY" - "$ROOT/build/sfx/payload.zip" "$OUT.tmp" <<'PY'
 import os, struct, sys
 zsize = os.path.getsize(sys.argv[1])
 with open(sys.argv[2], 'ab') as f:
@@ -100,4 +101,4 @@ PY
 mv "$OUT.tmp" "$OUT"
 ls -lh "$OUT"
 sha256sum "$OUT" | tee "$OUT.sha256"
-file "$OUT"
+file "$OUT" || true
