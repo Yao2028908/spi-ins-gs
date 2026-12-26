@@ -131,6 +131,15 @@ __device__ __forceinline__ bool offTileGridForCovariance(
 __device__ __forceinline__ float2 projectToPixel(const float3 p_view, const float inv_z,
 	const ViewIntrinsics& intrinsics, const float2 image_centre)
 {
+	if (intrinsics.model == kEquirectModel)
+	{
+		const float r = sqrtf(fmaxf(p_view.x * p_view.x + p_view.y * p_view.y + p_view.z * p_view.z, 1.0e-8f));
+		const float ang_u = atan2f(p_view.x, p_view.z) * 0.15915494309f;
+		const float sin_v = fminf(fmaxf(p_view.y / r, -1.0f), 1.0f);
+		const float ang_v = asinf(sin_v) * 0.31830988618f;
+		return {image_centre.x + image_centre.x * 2.0f * ang_u,
+			image_centre.y - image_centre.y * 2.0f * ang_v};
+	}
 	return {fmaf(intrinsics.focal_x * p_view.x, inv_z, image_centre.x),
 		fmaf(intrinsics.focal_y * p_view.y, inv_z, image_centre.y)};
 }
@@ -283,7 +292,7 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 	const float* const point = a.orig_points + 3 * idx;
 	const float3 p_orig = {point[0], point[1], point[2]};
 	float3 p_view;
-	if (!inFrontOfNearPlane(p_orig, view, p_view))
+	if (!inFrontOfNearPlane(p_orig, view, p_view, intrinsics.model))
 		return false;
 
 	const float inv_z = rcpApprox(p_view.z);
@@ -559,7 +568,7 @@ void FORWARD::preprocess(
 		out.point_list_keys_ids_unsorted, out.emit_counter, out.emit_cap, out.depth_scale, out.packed_begin_bit,
 		out.large_splat_list, out.counted_large_cap, divisor(B)};
 	for (int v = 0; v < B; ++v)
-		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v]);
+		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v], cams.model ? cams.model[v] : 0);
 	const PreprocessKernel kernel = batch
 		? (emit ? preprocessCUDA<true, true> : preprocessCUDA<false, true>)
 		: (emit ? preprocessCUDA<true, false> : preprocessCUDA<false, false>);

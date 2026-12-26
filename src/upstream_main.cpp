@@ -365,7 +365,7 @@ static void save_ply(const std::string& path, const GaussianParameters& p) {
 // ---------------------------------------------------------------------------
 // Camera assembly helpers
 // ---------------------------------------------------------------------------
-struct CamSrc { int uid; int h,w; float tanfovx,tanfovy; double Rwc[9]; double T[3]; Image img; };
+struct CamSrc { int uid; int model; int h,w; float tanfovx,tanfovy; double Rwc[9]; double T[3]; Image img; };
 struct BuiltCam { instantgs::Camera cam; int res_h, res_w; };
 
 // pack one camera's transforms (verbatim packCameraTransforms per-camera)
@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
     // ---- source cameras (full res) ----
     std::vector<CamSrc> src;
     for(int r:train_rows){ auto&im=imgs[r]; auto&cc=cam_by_id[im.camera_id]; CamSrc cd; cd.uid=(int)src.size(); cd.h=cc.height; cd.w=cc.width;
+        cd.model=cc.model;
         cd.tanfovx=(float)((double)cc.width/(2.0*cc.fx)); cd.tanfovy=(float)((double)cc.height/(2.0*cc.fy));
         for(int k=0;k<9;k++)cd.Rwc[k]=im.R[k]; for(int k=0;k<3;k++)cd.T[k]=im.t[k];
         src.push_back(std::move(cd)); }
@@ -515,7 +516,7 @@ int main(int argc, char** argv) {
             cam.world_view_transform=upload_f32(views[i].data(),{4,4});
             cam.camera_center=upload_f32(centersF[i].data(),{3});
             cam.view_rotation=upload_f32(rots[i].data(),{3,3});
-            cam.tanfovx=src[i].tanfovx; cam.tanfovy=src[i].tanfovy;
+            cam.tanfovx=src[i].tanfovx; cam.tanfovy=src[i].tanfovy; cam.model=src[i].model;
             cam.image_stack_index={stacks[l],(int64_t)i};
             cam.target=stacks[l].select(0,(int64_t)i);
             resolution_cameras[l][i]=BuiltCam{std::move(cam),stackH[l],stackW[l]};
@@ -606,7 +607,7 @@ int main(int argc, char** argv) {
             cam.world_view_transform=upload_f32(views[i].data(),{4,4});
             cam.camera_center=upload_f32(centersF[i].data(),{3});
             cam.view_rotation=upload_f32(rots[i].data(),{3,3});
-            cam.tanfovx=src[i].tanfovx; cam.tanfovy=src[i].tanfovy;
+            cam.tanfovx=src[i].tanfovx; cam.tanfovy=src[i].tanfovy; cam.model=src[i].model;
             cam.image_stack_index={stacks[0],(int64_t)i}; cam.target=stacks[0].select(0,(int64_t)i);
             auto out=at::empty({3,src[i].h,src[i].w},at::TensorOptions().dtype(at::kByte).device(at::kCUDA));
             renderForward<FORWARD::Variant::kRender>(background,state->parameters,cam,3,(float)opt.compact_box_mult,scratch,out,(float)radius);

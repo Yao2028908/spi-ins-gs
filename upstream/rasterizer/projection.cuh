@@ -5,9 +5,19 @@
 #include "rasterizer/rasterizer.h"
 
 constexpr float kNearPlane = 0.2f;
+constexpr int kEquirectModel = 17;
 
-__forceinline__ __device__ bool inFrontOfNearPlane(const float3& p_orig, const float* viewmatrix, float3& p_view)
+__forceinline__ __device__ bool inFrontOfNearPlane(const float3& p_orig, const float* viewmatrix, float3& p_view,
+	const int model = 0)
 {
+	if (model == kEquirectModel)
+	{
+		const float2 xy = transformPoint4x3XY(p_orig, viewmatrix);
+		p_view.x = xy.x;
+		p_view.y = xy.y;
+		p_view.z = transformPoint4x3Z(p_orig, viewmatrix);
+		return p_view.x * p_view.x + p_view.y * p_view.y + p_view.z * p_view.z > kNearPlane * kNearPlane;
+	}
 	p_view.z = transformPoint4x3Z(p_orig, viewmatrix);
 	if (!(p_view.z > kNearPlane))
 		return false;
@@ -22,12 +32,18 @@ constexpr float kFrustumGuard = 1.3f;
 struct ViewIntrinsics
 {
 	float limx, limy, focal_x, focal_y, inv_tan_fovx, inv_tan_fovy;
+	int model = 0;
+	float width = 0.0f, height = 0.0f;
 };
 
-inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy)
+inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy,
+	const int model = 0)
 {
+	if (model == kEquirectModel)
+		return {1.0e6f, 1.0e6f, (float)W * 0.15915494309f, (float)H * 0.31830988618f, 0.15915494309f, 0.31830988618f, kEquirectModel,
+			(float)W, (float)H};
 	return {kFrustumGuard * tan_fovx, kFrustumGuard * tan_fovy, W / (2.0f * tan_fovx), H / (2.0f * tan_fovy),
-		1.0f / tan_fovx, 1.0f / tan_fovy};
+		1.0f / tan_fovx, 1.0f / tan_fovy, model, (float)W, (float)H};
 }
 
 struct ProjectedCov
@@ -66,6 +82,29 @@ __device__ __forceinline__ vec3 projectAxis(const vec3 scale, const mat3& R, con
 __device__ __forceinline__ ProjectedCov projectCov(const float3 t, const float inv_tz,
 	const ViewIntrinsics& intrinsics, const vec3 scale, const mat3& R, const float* view)
 {
+	if (intrinsics.model == kEquirectModel)
+	{
+		const float X = t.x, Y = t.y, Z = t.z;
+		const float r2 = fmaxf(X * X + Y * Y + Z * Z, 1.0e-8f);
+		const float r = sqrtf(r2);
+		const float rho2 = fmaxf(X * X + Z * Z, 1.0e-8f);
+		const float rho = sqrtf(rho2);
+		const float Wu = intrinsics.width * 0.15915494309f;
+		const float Hu = intrinsics.height * 0.31830988618f;
+		const float J00 = Wu * (Z / rho2);
+		const float J01 = 0.0f;
+		const float J02 = -Wu * (X / rho2);
+		const float J10 = -Hu * (Y * X / (rho * r2));
+		const float J11 = Hu * (rho / r2);
+		const float J12 = -Hu * (Y * Z / (rho * r2));
+		const vec3 T0(view[0] * J00 + view[1] * J01 + view[2] * J02,
+			view[4] * J00 + view[5] * J01 + view[6] * J02,
+			view[8] * J00 + view[9] * J01 + view[10] * J02);
+		const vec3 T1(view[0] * J10 + view[1] * J11 + view[2] * J12,
+			view[4] * J10 + view[5] * J11 + view[6] * J12,
+			view[8] * J10 + view[9] * J11 + view[10] * J12);
+		return {T0, T1, projectAxis(scale, R, T0), projectAxis(scale, R, T1)};
+	}
 	const float focal_x = intrinsics.focal_x, focal_y = intrinsics.focal_y;
 	const float J00 = focal_x * inv_tz;
 	const float J02 = -(focal_x * t.x) * (inv_tz * inv_tz);

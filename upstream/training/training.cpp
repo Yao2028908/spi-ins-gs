@@ -239,6 +239,7 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     }
     arguments.tan_fovx.push_back(viewpoint_cam.tanfovx);
     arguments.tan_fovy.push_back(viewpoint_cam.tanfovy);
+    arguments.cam_model.push_back(viewpoint_cam.model);
     targets.push_back(viewpoint_cam.target);
     if (freq_cameras) {
       const uint64_t draw_index = static_cast<uint64_t>(step) * kMaxBatchViews + freq_cameras->seed_hashes.size();

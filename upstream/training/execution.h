@@ -42,6 +42,7 @@ struct TrainingDrawArgs
 {
 	at::Tensor viewmatrix, campos;
 	std::vector<float> tan_fovx, tan_fovy;
+	std::vector<int> cam_model;
 	std::vector<int64_t> image_indices;
 	int image_height = 0;
 	int image_width = 0;

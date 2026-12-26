@@ -109,6 +109,7 @@ namespace CudaRasterizer
 			const float* tan_fovy;
 			CameraImageIndices image_indices;
 			float depth_scale = 0.0f;
+			const int* model = nullptr;
 		};
 
 		struct GaussianInputs

@@ -14,6 +14,7 @@ struct Camera {
   int image_height, image_width;
   at::Tensor world_view_transform, camera_center, view_rotation;
   float tanfovx, tanfovy;
+  int model = 0;
   ImageStackIndex image_stack_index;
   at::Tensor target;
 };

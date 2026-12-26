@@ -277,7 +277,8 @@ TrainingForwardResult trainingForward(Execution& execution, TrainingCall& call, 
 	const auto order = tileOrder(d.tile_caches, call.tile_cache_states, horizontalTiles(W) * verticalTiles(H), replay);
 	const Rasterizer::Cameras cams = {
 		B, d.viewmatrix.data_ptr<float>(), d.campos.data_ptr<float>(), d.tan_fovx.data(), d.tan_fovy.data(),
-		image_indices, execution.depth_scale};
+		image_indices, execution.depth_scale,
+		d.cam_model.empty() ? nullptr : d.cam_model.data()};
 	const auto scene = gaussianInputs(P, d.degree, s.means3D, s.dc, s.sh_rest, s.opacity,
 		s.scales, s.rotations, s.compact_box_mult);
 	const Rasterizer::ImageSettings image{W, H, s.background.data_ptr<float>()};

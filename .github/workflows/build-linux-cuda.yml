@@ -1,0 +1,80 @@
+name: build-linux-cuda
+
+on:
+  workflow_dispatch:
+    inputs:
+      gencode:
+        description: 'GENCODE 覆盖（默认全架构 30/40/50 系 + Blackwell）'
+        required: false
+        default: 'full'
+      quick:
+        description: '只编 sm_89 + sm_120（快速验证）'
+        required: false
+        default: 'false'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit 12.8
+        uses: Jimver/cuda-toolkit@master
+        id: cuda
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+          sub-packages: '["nvcc","cudart_dev","cudart","crt","nvtx","thrust","cub"]'
+          non-cuda-sub-packages: '["libcublas-dev","libcublas"]'
+
+      - name: Show nvcc
+        run: |
+          export CUDA_HOME=/usr/local/cuda-12.8
+          $CUDA_HOME/bin/nvcc --version || nvcc --version
+          g++ --version | head -1
+
+      - name: Build upstream core
+        env:
+          QUICK: ${{ github.event.inputs.quick }}
+        run: |
+          set -euo pipefail
+          export CUDA_HOME=/usr/local/cuda-12.8
+          export PATH=$CUDA_HOME/bin:$PATH
+          if [ "${QUICK}" = "true" ]; then
+            export GENCODE='-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120'
+          else
+            export GENCODE='-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_100,code=compute_100 -gencode arch=compute_120,code=compute_120'
+          fi
+          echo "GENCODE=$GENCODE"
+          bash scripts/build_upstream.sh 2>&1 | tee /tmp/build_upstream.log
+          ls -l build_upstream/libupstream.a build_upstream/igs-upstream || true
+
+      - name: Build driver binary
+        run: |
+          set -euo pipefail
+          export CUDA_HOME=/usr/local/cuda-12.8
+          export PATH=$CUDA_HOME/bin:$PATH
+          bash scripts/build_upstream_bin.sh 2>&1 | tee /tmp/build_bin.log
+          ls -l build_upstream/igs-upstream
+          file build_upstream/igs-upstream
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: igs-upstream-linux-x64
+          path: |
+            build_upstream/igs-upstream
+            build_upstream/libupstream.a
+          if-no-files-found: warn
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            /tmp/build_upstream.log
+            /tmp/build_bin.log
+          if-no-files-found: ignore
