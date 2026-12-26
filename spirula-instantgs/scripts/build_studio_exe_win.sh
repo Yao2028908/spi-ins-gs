@@ -27,7 +27,13 @@ SPGS_EXE="$ROOT/dist/spgs.exe"
 IGS_EXE="${IGS_NATIVE_EXE:-$ROOT/../instantgs-native/bin/igs-native.exe}"
 STUB="$ROOT/build/sfx/spgs-studio-stub.exe"
 MINGW="${MINGW:-x86_64-w64-mingw32-g++-posix}"
-command -v "$MINGW" >/dev/null 2>&1 || MINGW=g++
+if ! command -v "$MINGW" >/dev/null 2>&1; then
+  for c in x86_64-w64-mingw32-g++ g++-mingw-w64 g++; do
+    if command -v "$c" >/dev/null 2>&1; then MINGW="$c"; break; fi
+  done
+fi
+command -v "$MINGW" >/dev/null 2>&1 || { echo "no mingw g++ found (need x86_64-w64-mingw32-g++)" >&2; exit 1; }
+echo "==> using mingw: $MINGW"
 PY="$(command -v python3 || command -v python)"
 
 for f in "$SPIRULA_EXE" "$FFMPEG_EXE" "$SPGS_EXE" "$IGS_EXE"; do
@@ -49,7 +55,7 @@ cp "$IGS_EXE" "$STAGE/igs-native.exe"
 cp "$FFMPEG_EXE" "$STAGE/ffmpeg.exe"
 printf '%s\r\n' "$VERSION" > "$STAGE/VERSION.txt"
 "$SPGS_EXE" --version 2>/dev/null | head -1 | sed 's/^spgs //' | tr -d '\r' > "$STAGE/spgs.version" || printf '0.3.0\n' > "$STAGE/spgs.version"
-printf 'igs-native 0.5.0 (torch-free; C++17 CPU trainer, InstantGS e2a14b9 aligned; Windows build: CPU backend)\n' > "$STAGE/igs-native.version"
+printf 'igs-native 0.6.0 (torch-free; verbatim InstantGS upstream core; CUDA 12.8 static, sm_80/86/89/90/100/120 + PTX)\n' > "$STAGE/igs-native.version"
 printf '2026.12.15 (3b01378)\n' > "$STAGE/spirula.version"
 
 cp "$CACHE/ffmpeg_x/LICENSE.txt" "$STAGE/licenses/ffmpeg-LICENSE.txt" 2>/dev/null || true
@@ -60,25 +66,26 @@ cp "$ROOT/NOTICE.md" "$STAGE/licenses/NOTICE.md" 2>/dev/null || true
 cp "$ROOT/third_party/miniz/LICENSE" "$STAGE/licenses/miniz-LICENSE.txt" || true
 cp "$ROOT/../instantgs-native/LICENSE" "$STAGE/licenses/instantgs-native-LICENSE" 2>/dev/null || true
 
-cat > "$STAGE/README.txt" <<'EOF'
-spgs-studio 0.3.0 (Windows x64 单文件, 0 外部依赖)
+cat > "$STAGE/README.txt" <<EOF
+spgs-studio $VERSION (Windows x64 单文件, 0 外部依赖)
   spirula.exe      Spirula Studio v2026.12.15  (GUI / SfM / 全部工具，原样未改)
   spgs.exe         流程胶水 0.3.0 (frames → sfm → adapt → check → train → export)
-  igs-native.exe   原生 InstantGS 训练器 (C++17, 无 PyTorch / 无 conda / 无 Python 运行时; 本 Windows 版为 CPU 后端)
-  ffmpeg.exe       静态 ffmpeg 9.0.2
+  igs-native.exe   原生 InstantGS 训练器 0.6.0 (官方 C++/CUDA 内核原样编译; 无 PyTorch / 无 conda / 无 Python 运行时)
+                   CUDA 12.8 静态链接, 覆盖 sm_80/86/89/90/100/120 + compute_120 PTX (30/40/50 系 + Blackwell)
+  ffmpeg.exe       静态 ffmpeg
 
 用法（PowerShell / cmd）：
-  spgs-studio-0.3.0.exe                             打开 Spirula GUI（双击即可）
-  spgs-studio-0.3.0.exe doctor                      环境自检
-  spgs-studio-0.3.0.exe from-workspace WS -o OUT    GUI 工作区 → 去畸变 → 校验 → igs-native 训练 → scene.ply
-  spgs-studio-0.3.0.exe run VIDEO.mp4 -o OUT        一条龙：抽帧 → SfM → 适配 → 训练 → ply
-  spgs-studio-0.3.0.exe --help                      全部入口
-  spgs-studio-0.3.0.exe --sfx-info                  打印解压目录
+  spgs-studio-$VERSION.exe                             打开 Spirula GUI（双击即可）
+  spgs-studio-$VERSION.exe doctor                      环境自检
+  spgs-studio-$VERSION.exe from-workspace WS -o OUT    GUI 工作区 → 去畸变 → 校验 → igs-native 训练 → scene.ply
+  spgs-studio-$VERSION.exe run VIDEO.mp4 -o OUT        一条龙：抽帧 → SfM → 适配 → 训练 → ply
+  spgs-studio-$VERSION.exe --help                      全部入口
+  spgs-studio-$VERSION.exe --sfx-info                  打印解压目录
 
-首次运行解压到 %LOCALAPPDATA%\spgs-studio\0.3.0（一次性，约 450 MB）。
-说明：Windows 版训练器 igs-native.exe 只带 CPU 后端（本包在 Linux 上交叉编译，没有 Windows nvcc；
-      训练照常可跑，速度比 CUDA 慢）。需要 GPU 加速时可用 Linux 的 .run（CUDA sm_80/86/89 + PTX）。
-环境要求：Windows 10/11 x64，带 Vulkan 的显卡（Spirula SfM 用；NVIDIA 显卡驱动自带）。
+首次运行解压到 %LOCALAPPDATA%\\spgs-studio\\$VERSION（一次性）。
+环境要求：Windows 10/11 x64。
+  训练 (igs-native.exe)：NVIDIA 显卡 + 驱动（CUDA 12.x 运行库已内置，只需驱动）。
+  SfM (Spirula)：带 Vulkan 的显卡（NVIDIA 驱动自带 Vulkan）。
 EOF
 
 du -sh "$STAGE" "$STAGE"/* | sort -h | tail -8
