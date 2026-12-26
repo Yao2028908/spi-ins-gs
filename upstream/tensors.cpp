@@ -429,7 +429,12 @@ at::Tensor renderForward(const at::Tensor& background, const GaussianParameters&
 	return color_buffer;
 }
 
-// MSVC rejects a function-type alias in an explicit instantiation (C2206); spell out at::Tensor.
-template at::Tensor renderForward<FORWARD::Variant::kRender>;
-template at::Tensor renderForward<FORWARD::Variant::kRenderFP16>;
+// MSVC rejects a function-type alias in an explicit instantiation (C2206/C2470);
+// spell out the return type AND the parameter list.
+template at::Tensor renderForward<FORWARD::Variant::kRender>(
+	const at::Tensor&, const GaussianParameters&, const Camera&, int, float,
+	ForwardScratch&, const at::Tensor&, float);
+template at::Tensor renderForward<FORWARD::Variant::kRenderFP16>(
+	const at::Tensor&, const GaussianParameters&, const Camera&, int, float,
+	ForwardScratch&, const at::Tensor&, float);
 }
