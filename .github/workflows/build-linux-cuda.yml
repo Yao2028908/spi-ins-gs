@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       gencode:
-        description: 'GENCODE 覆盖（默认全架构 30/40/50 系 + Blackwell）'
+        description: 'GENCODE 覆盖（默认全架构 V100/2080Ti + 30/40/50 系 + Blackwell）'
         required: false
         default: 'full'
       quick:
@@ -42,7 +42,7 @@ jobs:
           if [ "${QUICK}" = "true" ]; then
             export GENCODE='-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120'
           else
-            export GENCODE='-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_100,code=compute_100 -gencode arch=compute_120,code=compute_120'
+            export GENCODE='-gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_100,code=compute_100 -gencode arch=compute_120,code=compute_120'
           fi
           echo "GENCODE=$GENCODE"
           bash scripts/build_upstream.sh 2>&1 | tee /tmp/build_upstream.log
