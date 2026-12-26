@@ -55,9 +55,13 @@ cl /nologo %HOSTCXX% %DEFINES% %INC% %FI% /c "%ROOT%\src\upstream_main.cpp" /Fo"
 cl /nologo %HOSTCXX% %DEFINES% %INC% %FI% /c "%ROOT%\src\colmap_io.cpp" /Fo"%OUT%\colmap_io.obj" || exit /b 1
 
 echo [3/3] link (static cudart) ...
+REM cmd.exe does not glob, so nvlink would see a literal "*.cu.obj" -- build the list explicitly.
+set OBJS=
+for %%f in ("%OUT%\*.cu.obj")  do set OBJS=!OBJS! "%%~ff"
+for %%f in ("%OUT%\*.cpp.obj") do set OBJS=!OBJS! "%%~ff"
+set OBJS=!OBJS! "%OUT%\upstream_main.obj" "%OUT%\colmap_io.obj"
 %NVCC% -O3 -std=c++20 %GENCODE% -cudart static -Xcompiler "/O2" ^
-  "%OUT%\*.cu.obj" "%OUT%\*.cpp.obj" "%OUT%\upstream_main.obj" "%OUT%\colmap_io.obj" ^
-  -o "%OUT%\igs-upstream.exe" -Xlinker "/STACK:8388608" || exit /b 1
+  !OBJS! -o "%OUT%\igs-upstream.exe" -Xlinker "/STACK:8388608" || exit /b 1
 
 echo.
 echo OK %OUT%\igs-upstream.exe
