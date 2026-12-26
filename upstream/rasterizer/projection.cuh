@@ -40,7 +40,7 @@ inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_f
 	const int model = 0)
 {
 	if (model == kEquirectModel)
-		return {1.0e6f, 1.0e6f, (float)W * 0.15915494309f, (float)H * 0.31830988618f, 0.15915494309f, 0.31830988618f, kEquirectModel,
+		return {1.0f, 1.0f, (float)W * 0.15915494309f, (float)H * 0.31830988618f, 0.15915494309f, 0.31830988618f, kEquirectModel,
 			(float)W, (float)H};
 	return {kFrustumGuard * tan_fovx, kFrustumGuard * tan_fovy, W / (2.0f * tan_fovx), H / (2.0f * tan_fovy),
 		1.0f / tan_fovx, 1.0f / tan_fovy, model, (float)W, (float)H};
