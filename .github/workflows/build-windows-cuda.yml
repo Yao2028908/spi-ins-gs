@@ -18,10 +18,9 @@ jobs:
       - name: Build native Windows CUDA exe (all arch)
         shell: cmd
         run: |
-          cd instantgs-native
           call scripts\build_windows_cuda.bat
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
           name: igs-upstream-windows-cuda
-          path: instantgs-native/build_win/igs-upstream.exe
+          path: build_win/igs-upstream.exe
