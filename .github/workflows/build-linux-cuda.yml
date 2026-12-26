@@ -25,12 +25,10 @@ jobs:
         with:
           cuda: '12.8.0'
           method: 'network'
-          sub-packages: '["nvcc","cudart_dev","cudart","crt","nvtx","thrust","cub"]'
-          non-cuda-sub-packages: '["libcublas-dev","libcublas"]'
 
       - name: Show nvcc
         run: |
-          export CUDA_HOME=/usr/local/cuda-12.8
+          export CUDA_HOME="${CUDA_PATH:-/usr/local/cuda}"
           $CUDA_HOME/bin/nvcc --version || nvcc --version
           g++ --version | head -1
 
@@ -39,7 +37,7 @@ jobs:
           QUICK: ${{ github.event.inputs.quick }}
         run: |
           set -euo pipefail
-          export CUDA_HOME=/usr/local/cuda-12.8
+          export CUDA_HOME="${CUDA_PATH:-/usr/local/cuda}"
           export PATH=$CUDA_HOME/bin:$PATH
           if [ "${QUICK}" = "true" ]; then
             export GENCODE='-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120'
@@ -53,7 +51,7 @@ jobs:
       - name: Build driver binary
         run: |
           set -euo pipefail
-          export CUDA_HOME=/usr/local/cuda-12.8
+          export CUDA_HOME="${CUDA_PATH:-/usr/local/cuda}"
           export PATH=$CUDA_HOME/bin:$PATH
           bash scripts/build_upstream_bin.sh 2>&1 | tee /tmp/build_bin.log
           ls -l build_upstream/igs-upstream
