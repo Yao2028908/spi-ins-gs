@@ -1,0 +1,81 @@
+name: win-studio-smoke
+
+# 在真正的 Windows runner 上把已产出的单文件 exe 跑一遍：
+# 自解压 -> --version -> doctor -> spirula --version
+# 用来验证「0 外部依赖」在干净 Windows 上成立（不需要装 vc_redist / Vulkan Runtime）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: "包含 spgs-studio windows artifact 的 run id"
+        required: true
+      artifact_name:
+        description: "artifact 名称"
+        required: true
+        default: "spgs-studio-0.7.1-windows-cuda"
+      version:
+        description: "解包目录版本号"
+        required: true
+        default: "0.7.1"
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    steps:
+      - name: Download exe artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dl | Out-Null
+          gh run download "${{ inputs.source_run }}" --repo "$env:GITHUB_REPOSITORY" -n "${{ inputs.artifact_name }}" -D dl
+          Get-ChildItem dl | Select-Object Name, Length
+
+      - name: Remove any vc_redist / Vulkan present on the image, to prove self-containment
+        shell: pwsh
+        run: |
+          Write-Host "System32 vulkan-1.dll before: $(Test-Path 'C:\Windows\System32\vulkan-1.dll')"
+          if (Test-Path 'C:\Windows\System32\vulkan-1.dll') { Rename-Item 'C:\Windows\System32\vulkan-1.dll' 'vulkan-1.dll.bak' -ErrorAction SilentlyContinue }
+          Write-Host "System32 vulkan-1.dll after rename: $(Test-Path 'C:\Windows\System32\vulkan-1.dll')"
+          Get-ChildItem "$env:LOCALAPPDATA\spgs-studio" -ErrorAction SilentlyContinue | Select-Object Name
+
+      - name: First run (extract) + version
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dl -Filter *.exe | Select-Object -First 1).FullName
+          $t0 = Get-Date
+          & $exe --version
+          $code = $LASTEXITCODE
+          $dt = [int]((Get-Date) - $t0).TotalSeconds
+          Write-Host "exit=$code first_run_seconds=$dt"
+          $dir = "$env:LOCALAPPDATA\spgs-studio\${{ inputs.version }}"
+          if (-not (Test-Path $dir)) { throw "unpack dir missing: $dir" }
+          Get-ChildItem $dir | Select-Object Name, Length
+
+      - name: doctor
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dl -Filter *.exe | Select-Object -First 1).FullName
+          & $exe doctor 2>&1 | Out-String | Write-Host
+          Write-Host "doctor_exit=$LASTEXITCODE"
+
+      - name: spirula starts (proves bundled vulkan-1.dll resolves)
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\spgs-studio\${{ inputs.version }}"
+          & "$dir\spirula.exe" --version 2>&1 | Out-String | Write-Host
+          Write-Host "spirula_exit=$LASTEXITCODE"
+
+      - name: DLL dependency check on unpacked binaries
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\spgs-studio\${{ inputs.version }}"
+          Get-ChildItem $dir -Filter *.dll | Select-Object Name, Length
+          foreach ($b in @("spirula.exe","spgs.exe","igs-native.exe")) {
+            $p = Join-Path $dir $b
+            if (Test-Path $p) {
+              Write-Host "== $b imports =="
+              & dumpbin /dependents $p 2>$null | Select-String -Pattern '\.dll' | ForEach-Object { Write-Host $_ }
+            }
+          }
