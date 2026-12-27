@@ -52,30 +52,71 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path runtime | Out-Null
-          $crt = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($crt) {
-            foreach ($d in @("vcruntime140.dll","vcruntime140_1.dll","msvcp140.dll")) {
-              $p = Join-Path $crt.FullName $d
-              if (Test-Path $p) { Copy-Item $p runtime; Write-Host "CRT: $d" }
-            }
-          } else { Write-Warning "MSVC CRT redist directory not found" }
 
-          $cands = @()
-          if ($env:VULKAN_SDK) { $cands += (Join-Path $env:VULKAN_SDK "Bin\vulkan-1.dll") }
-          $cands += "C:\Windows\System32\vulkan-1.dll"
-          $vk = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          # ---------- MSVC C++ runtime ----------
+          $crtCands = @()
+          if ($env:VCToolsRedistDir) { $crtCands += (Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC143.CRT") }
+          $crtCands += (Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Directory -Filter "Microsoft.VC143.CRT" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*x64*" } | ForEach-Object { $_.FullName })
+          $crtCands += (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022" -Recurse -Directory -Filter "Microsoft.VC143.CRT" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*x64*" } | ForEach-Object { $_.FullName })
+          foreach ($d in $crtCands) {
+            foreach ($n in @("vcruntime140.dll","vcruntime140_1.dll","msvcp140.dll")) {
+              $p = Join-Path $d $n
+              if ((Test-Path $p) -and -not (Test-Path "runtime\$n")) { Copy-Item $p runtime -Force; Write-Host "CRT: $n <- $d" }
+            }
+          }
+          foreach ($n in @("vcruntime140.dll","vcruntime140_1.dll","msvcp140.dll")) {
+            if (-not (Test-Path "runtime\$n") -and (Test-Path "C:\Windows\System32\$n")) {
+              Copy-Item "C:\Windows\System32\$n" runtime -Force; Write-Host "CRT(system32): $n"
+            }
+          }
+          if (-not (Test-Path "runtime\vcruntime140.dll")) { Write-Warning "vcruntime140.dll not bundled; users will need vc_redist" }
+
+          # ---------- Vulkan loader ----------
+          function Find-Vk {
+            $c = @()
+            $c += "C:\Windows\System32\vulkan-1.dll"
+            if ($env:VULKAN_SDK) { $c += (Join-Path $env:VULKAN_SDK "Bin\vulkan-1.dll") }
+            $c += (Get-ChildItem "C:\VulkanSDK" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "Bin\vulkan-1.dll" })
+            foreach ($p in $c) { if ($p -and (Test-Path $p)) { return $p } }
+            $f = Get-ChildItem "C:\VulkanSDK" -Recurse -Filter "vulkan-1.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($f) { return $f.FullName }
+            return $null
+          }
+
+          $vk = Find-Vk
           if (-not $vk) {
-            $f = Get-ChildItem "C:\VulkanSDK" -Recurse -Filter vulkan-1.dll -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($f) { $vk = $f.FullName }
+            # fastest path: LunarG Vulkan *Runtime* installer (~2MB) drops vulkan-1.dll into System32
+            $u = "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/VulkanRT-1.4.370.0-Installer.exe"
+            try {
+              Write-Host "trying Vulkan runtime installer: $u"
+              Invoke-WebRequest -Uri $u -OutFile vkrt.exe -UseBasicParsing -TimeoutSec 180
+              Write-Host "downloaded $((Get-Item vkrt.exe).Length) bytes"
+              Start-Process -FilePath ".\vkrt.exe" -ArgumentList "/S" -Wait
+              Start-Sleep -Seconds 8
+              $vk = Find-Vk
+              Write-Host "after runtime install: $vk"
+            } catch { Write-Warning "runtime installer path failed: $_" }
           }
-          if (-not $vk -or -not (Test-Path $vk)) {
+          if (-not $vk) {
             Write-Host "vulkan-1.dll not present; installing Vulkan SDK"
-            choco install vulkan-sdk -y --no-progress
-            $f = Get-ChildItem "C:\VulkanSDK" -Recurse -Filter vulkan-1.dll -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($f) { $vk = $f.FullName }
+            choco install vulkan-sdk -y --no-progress --ignore-checksums
+            Start-Sleep -Seconds 15
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+            Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
+            Write-Host "C:\VulkanSDK exists=$(Test-Path 'C:\VulkanSDK')"
+            Get-ChildItem "C:\VulkanSDK" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+            $vk = Find-Vk
           }
-          if ($vk -and (Test-Path $vk)) { Copy-Item $vk runtime\vulkan-1.dll; Write-Host "Vulkan loader: $vk" }
-          else { throw "no vulkan-1.dll could be obtained" }
+          if (-not $vk) {
+            Write-Host "falling back to full-disk search"
+            $f = Get-ChildItem "C:\VulkanSDK","C:\Program Files","C:\ProgramData" -Recurse -Filter "vulkan-1.dll" -ErrorAction SilentlyContinue | Select-Object -First 2
+            $f | ForEach-Object { Write-Host "found: $($_.FullName)" }
+            $f2 = $f | Where-Object { $_.FullName -match 'vulkan-1' } | Select-Object -First 1
+            if ($f2) { $vk = $f2.FullName }
+          }
+          if (-not $vk) { throw "no vulkan-1.dll could be obtained" }
+          Copy-Item $vk runtime\vulkan-1.dll -Force
+          Write-Host "Vulkan loader: $vk"
           Get-ChildItem runtime | Select-Object Name, Length
 
       - name: Assemble unified single-file exe (SFX)
