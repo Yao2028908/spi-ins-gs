@@ -5,6 +5,15 @@ name: build-windows-studio-cuda
 # or commit under prebuilt/), then run this workflow. Artifact = spgs-studio-0.6.0.exe.
 on:
   workflow_dispatch:
+    inputs:
+      igs_native_from_run:
+        description: "(可选) 复用该 run 里的 igs-native.exe，留空则重新编译 CUDA 内核"
+        required: false
+        default: ""
+      igs_native_artifact:
+        description: "(可选) 上面那个 run 的 artifact 名"
+        required: false
+        default: "spgs-studio-0.7.1-windows-cuda"
 jobs:
   win-studio-cuda:
     runs-on: windows-2022
@@ -17,19 +26,35 @@ jobs:
       - name: Build spgs.exe (glue, PyInstaller)
         shell: bash
         run: |
-          pip install pyinstaller
+          pip install "numpy>=1.24" "Pillow>=9.0" "opencv-python-headless>=4.5" pyinstaller
           cd spirula-instantgs
           pyinstaller --onefile --name spgs --paths . --distpath dist --workpath build/pyi --specpath build/pyi scripts/spgs_cli.py
           ls -l dist/spgs.exe
 
       - name: Install CUDA 12.8
+        if: inputs.igs_native_from_run == ''
         uses: Jimver/cuda-toolkit@master
         with:
           cuda: '12.8.0'
           method: 'network'
+      - name: Reuse igs-native.exe from a previous artifact
+        if: inputs.igs_native_from_run != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _prev bin
+          gh run download "${{ inputs.igs_native_from_run }}" --repo "$GITHUB_REPOSITORY" -n "${{ inputs.igs_native_artifact }}" -D _prev
+          PREV=$(find _prev -name '*.exe' | head -1)
+          echo "prev exe: $PREV ($(stat -c%s "$PREV") bytes)"
+          python -c "import io,struct,sys,zipfile; d=open(sys.argv[1],'rb').read(); i=d.rfind(b'PK\\x05\\x06'); cdsz=struct.unpack('<I',d[i+12:i+16])[0]; cdoff=struct.unpack('<I',d[i+16:i+20])[0]; start=i+22-cdsz-cdoff; z=zipfile.ZipFile(io.BytesIO(d[start:])); open('bin/igs-native.exe','wb').write(z.read('igs-native.exe')); print('extracted igs-native.exe', len(z.read('igs-native.exe')))" "$PREV"
+          ls -l bin/igs-native.exe
+
       - name: Setup MSVC
+        if: inputs.igs_native_from_run == ''
         uses: ilammy/msvc-dev-cmd@v1
       - name: Build igs-native.exe (Windows CUDA, verbatim InstantGS upstream core)
+        if: inputs.igs_native_from_run == ''
         shell: cmd
         run: |
           call scripts\build_windows_cuda.bat
