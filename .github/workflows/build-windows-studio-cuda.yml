@@ -86,7 +86,7 @@ jobs:
           $vk = Find-Vk
           if (-not $vk) {
             # fastest path: LunarG Vulkan *Runtime* installer (~2MB) drops vulkan-1.dll into System32
-            $u = "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/VulkanRT-1.4.370.0-Installer.exe"
+            $u = "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/VulkanRT-X64-1.4.370.0-Installer.exe"
             try {
               Write-Host "trying Vulkan runtime installer: $u"
               Invoke-WebRequest -Uri $u -OutFile vkrt.exe -UseBasicParsing -TimeoutSec 180
