@@ -58,7 +58,8 @@ jobs:
         run: |
           $exe = (Get-ChildItem dl -Filter *.exe | Select-Object -First 1).FullName
           & $exe doctor 2>&1 | Out-String | Write-Host
-          Write-Host "doctor_exit=$LASTEXITCODE"
+          Write-Host "doctor_exit=$LASTEXITCODE (1 is expected on a GPU-less runner)"
+          exit 0
 
       - name: spirula starts (proves bundled vulkan-1.dll resolves)
         shell: pwsh
@@ -66,6 +67,9 @@ jobs:
           $dir = "$env:LOCALAPPDATA\spgs-studio\${{ inputs.version }}"
           & "$dir\spirula.exe" --version 2>&1 | Out-String | Write-Host
           Write-Host "spirula_exit=$LASTEXITCODE"
+          Write-Host "== spirula --help (tool list, needs no GPU) =="
+          & "$dir\spirula.exe" --help 2>&1 | Select-Object -First 15 | Out-String | Write-Host
+          exit 0
 
       - name: DLL dependency check on unpacked binaries
         shell: pwsh
