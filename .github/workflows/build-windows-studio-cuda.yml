@@ -48,19 +48,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      - name: Collect runtime DLLs (Vulkan loader + MSVC CRT)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path runtime | Out-Null
+          $crt = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($crt) {
+            foreach ($d in @("vcruntime140.dll","vcruntime140_1.dll","msvcp140.dll")) {
+              $p = Join-Path $crt.FullName $d
+              if (Test-Path $p) { Copy-Item $p runtime; Write-Host "CRT: $d" }
+            }
+          } else { Write-Warning "MSVC CRT redist directory not found" }
+
+          $cands = @()
+          if ($env:VULKAN_SDK) { $cands += (Join-Path $env:VULKAN_SDK "Bin\vulkan-1.dll") }
+          $cands += "C:\Windows\System32\vulkan-1.dll"
+          $vk = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $vk) {
+            $f = Get-ChildItem "C:\VulkanSDK" -Recurse -Filter vulkan-1.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($f) { $vk = $f.FullName }
+          }
+          if (-not $vk -or -not (Test-Path $vk)) {
+            Write-Host "vulkan-1.dll not present; installing Vulkan SDK"
+            choco install vulkan-sdk -y --no-progress
+            $f = Get-ChildItem "C:\VulkanSDK" -Recurse -Filter vulkan-1.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($f) { $vk = $f.FullName }
+          }
+          if ($vk -and (Test-Path $vk)) { Copy-Item $vk runtime\vulkan-1.dll; Write-Host "Vulkan loader: $vk" }
+          else { throw "no vulkan-1.dll could be obtained" }
+          Get-ChildItem runtime | Select-Object Name, Length
+
       - name: Assemble unified single-file exe (SFX)
         shell: bash
         run: |
           export PATH="/c/mingw64/bin:/mingw64/bin:$PATH"
           command -v x86_64-w64-mingw32-g++ || ls /c/mingw64/bin 2>/dev/null | head -20 || true
           cd spirula-instantgs
-          SPGS_BUNDLE_VERSION=0.6.0 \
+          SPGS_BUNDLE_VERSION=0.7.1 \
           SPIRULA_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/spirula.exe" \
           FFMPEG_EXE_SRC="$GITHUB_WORKSPACE/prebuilt/ffmpeg.exe" \
           IGS_NATIVE_EXE="$GITHUB_WORKSPACE/bin/igs-native.exe" \
+          RUNTIME_DLL_DIR="$GITHUB_WORKSPACE/runtime" \
           bash scripts/build_studio_exe_win.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: spgs-studio-0.6.0-windows-cuda
-          path: spirula-instantgs/dist/spgs-studio-0.6.0.exe
+          name: spgs-studio-0.7.1-windows-cuda
+          path: spirula-instantgs/dist/spgs-studio-0.7.1.exe

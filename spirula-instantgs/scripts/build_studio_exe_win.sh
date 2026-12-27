@@ -53,6 +53,22 @@ cp "$SPIRULA_EXE" "$STAGE/spirula.exe"
 cp "$SPGS_EXE" "$STAGE/spgs.exe"
 cp "$IGS_EXE" "$STAGE/igs-native.exe"
 cp "$FFMPEG_EXE" "$STAGE/ffmpeg.exe"
+
+# Self-contained runtime DLLs: the Vulkan loader and the MSVC C++ runtime.
+# Windows resolves DLLs from the executable's own directory first, so dropping them
+# next to the exes is enough — no vc_redist.exe, no Vulkan SDK install on the target.
+RUNTIME_DIR="${RUNTIME_DLL_DIR:-$ROOT/runtime}"
+if [ -d "$RUNTIME_DIR" ]; then
+  echo "==> staging runtime DLLs from $RUNTIME_DIR"
+  for dll in vulkan-1.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
+    if [ -f "$RUNTIME_DIR/$dll" ]; then
+      cp "$RUNTIME_DIR/$dll" "$STAGE/$dll"
+      echo "    + $dll"
+    else
+      echo "    ! $dll missing (target machine must provide it)"
+    fi
+  done
+fi
 printf '%s\r\n' "$VERSION" > "$STAGE/VERSION.txt"
 "$SPGS_EXE" --version 2>/dev/null | head -1 | sed 's/^spgs //' | tr -d '\r' > "$STAGE/spgs.version" || printf '0.3.0\n' > "$STAGE/spgs.version"
 printf 'igs-native 0.6.0 (torch-free; verbatim InstantGS upstream core; CUDA 12.8 static, sm_80/86/89/90/100/120 + PTX)\n' > "$STAGE/igs-native.version"
@@ -73,6 +89,8 @@ spgs-studio $VERSION (Windows x64 单文件, 0 外部依赖)
   igs-native.exe   原生 InstantGS 训练器 0.6.0 (官方 C++/CUDA 内核原样编译; 无 PyTorch / 无 conda / 无 Python 运行时)
                    CUDA 12.8 静态链接, 覆盖 sm_80/86/89/90/100/120 + compute_120 PTX (30/40/50 系 + Blackwell)
   ffmpeg.exe       静态 ffmpeg
+  vulkan-1.dll     Vulkan 加载器（随包，不需要单独装 Vulkan Runtime）
+  vcruntime140.dll / vcruntime140_1.dll / msvcp140.dll   MSVC C++ 运行库（随包，不需要装 vc_redist）
 
 用法（PowerShell / cmd）：
   spgs-studio-$VERSION.exe                             打开 Spirula GUI（双击即可）
@@ -83,9 +101,9 @@ spgs-studio $VERSION (Windows x64 单文件, 0 外部依赖)
   spgs-studio-$VERSION.exe --sfx-info                  打印解压目录
 
 首次运行解压到 %LOCALAPPDATA%\\spgs-studio\\$VERSION（一次性）。
-环境要求：Windows 10/11 x64。
-  训练 (igs-native.exe)：NVIDIA 显卡 + 驱动（CUDA 12.x 运行库已内置，只需驱动）。
-  SfM (Spirula)：带 Vulkan 的显卡（NVIDIA 驱动自带 Vulkan）。
+环境要求：Windows 10/11 x64 + NVIDIA 显卡驱动（显卡驱动自带的 Vulkan 与 CUDA 驱动是唯一的系统依赖）。
+  训练 (igs-native.exe)：CUDA 12.x 运行库已内置，只需驱动。
+  SfM (Spirula)：Vulkan 加载器已随包，只需驱动提供的 nvidia_icd.json。
 EOF
 
 du -sh "$STAGE" "$STAGE"/* | sort -h | tail -8
