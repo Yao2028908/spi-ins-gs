@@ -45,12 +45,12 @@ jobs:
 
       - name: Install Vulkan SDK
         shell: pwsh
+        timeout-minutes: 25
         run: |
-          $url = "https://sdk.lunarg.com/sdk/download/1.4.304.0/windows/VulkanSDK-1.4.304.0-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile vsdk.exe -UseBasicParsing
-          Write-Host "installer bytes: $((Get-Item vsdk.exe).Length)"
-          $p = Start-Process -FilePath .\vsdk.exe -ArgumentList "/S" -Wait -PassThru
-          Write-Host "installer exit: $($p.ExitCode)"
+          # The LunarG silent installer hangs on some runners; choco is the path
+          # the studio workflow already uses.
+          choco install vulkan-sdk -y --no-progress --ignore-checksums
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
           $dirs = @()
           if (Test-Path "C:\VulkanSDK") { $dirs = Get-ChildItem "C:\VulkanSDK" -Directory }
           if ($dirs.Count -eq 0) { throw "Vulkan SDK not installed (no C:\VulkanSDK\*)" }
@@ -58,6 +58,8 @@ jobs:
           Write-Host "resolved VULKAN_SDK=$sdk"
           echo "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
           echo "VULKAN_SDK=$sdk\Bin" >> $env:GITHUB_PATH
+          if (-not (Test-Path "$sdk\Include\vulkan\vulkan.h")) { throw "vulkan.h missing under $sdk" }
+          Write-Host "vulkan.h OK"
 
       - name: Build spirula.exe (Vulkan backend)
         shell: cmd
