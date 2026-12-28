@@ -124,9 +124,14 @@ static inline float logitf_(float p) {
 struct Camera {
     int width = 0, height = 0;
     float fx = 0, fy = 0, cx = 0, cy = 0;   // pinhole (COLMAP pixel convention)
+    int model = 1;                          // COLMAP camera model id; 17 = EQUIRECTANGULAR, 5 = OPENCV_FISHEYE
+    float k[4] = {0, 0, 0, 0};              // OPENCV_FISHEYE radial coefficients k1..k4
     float R[9];                             // world->camera rotation (row-major)
     float t[3];                             // world->camera translation
 };
+
+// True for camera models whose projection is not a plain perspective divide.
+static inline bool cam_is_wide(int model) { return model == 5 || model == 17; }
 
 struct ProjGauss {
     float mx = 0, my = 0, z = 0;   // pixel mean, camera-space depth

@@ -16,6 +16,67 @@
 
 #include "sh.h"
 
+static constexpr float kPi = 3.14159265358979323846f;
+
+// ---------------------------------------------------------------------------
+// OPENCV_FISHEYE (COLMAP model 5): equidistant fisheye with the k1..k4 radial
+// polynomial.  theta = atan(r) on the normalized plane, then
+//   theta_d = theta * (1 + k1 th^2 + k2 th^4 + k3 th^6 + k4 th^8)
+//   xu = theta_d * xn / r,  yu = theta_d * yn / r
+// The Jacobian is analytic; its derivative w.r.t. (X,Y,Z) (the "dJ" used by the
+// mean->Sigma2D path) is taken by central differences, which is exact enough at
+// ~1e-3 relative step and keeps this branch short.
+// ---------------------------------------------------------------------------
+struct FishTerms {
+    float u = 0, v = 0;
+    float r = 0, S = 1, tdp = 1, cf = 0, sf = 0;   // r, theta_d/r, d(theta_d)/dr, cos/sin of azimuth
+    float A = 1, B = 0, D = 1;                     // d(xu)/d(xn), d(xu)/d(yn), d(yu)/d(yn)
+    float invz = 0;
+};
+
+static inline bool fish_terms(const Camera& cam, float X, float Y, float Z, FishTerms& ft) {
+    if (!(Z > 1e-6f)) return false;
+    const float invz = 1.f / Z;
+    const float xn = X * invz, yn = Y * invz;
+    const float r2 = xn * xn + yn * yn;
+    const float r = std::sqrt(r2);
+    const float th = std::atan(r);
+    const float th2 = th * th;
+    const float k1 = cam.k[0], k2 = cam.k[1], k3 = cam.k[2], k4 = cam.k[3];
+    const float w = 1.f + th2 * (k1 + th2 * (k2 + th2 * (k3 + th2 * k4)));
+    const float b = 1.f + th2 * (2.f * k1 + th2 * (4.f * k2 + th2 * (6.f * k3 + th2 * 8.f * k4)));
+    const float td = th * w;
+    float S, tdp, cf, sf;
+    if (r > 1e-6f) {
+        S = td / r;
+        tdp = b / (1.f + r2);
+        cf = xn / r;
+        sf = yn / r;
+    } else {
+        S = 1.f; tdp = 1.f; cf = 0.f; sf = 0.f;
+    }
+    // d(xu)/d(xn): xu = S*xn with S = S(r), r = r(xn,yn); dS/dr = (tdp - S)/r
+    const float ds = tdp - S;
+    ft.invz = invz;
+    ft.r = r; ft.S = S; ft.tdp = tdp; ft.cf = cf; ft.sf = sf;
+    ft.A = S + cf * cf * ds;
+    ft.B = cf * sf * ds;
+    ft.D = S + sf * sf * ds;
+    ft.u = cam.fx * (xn * S) + cam.cx;
+    ft.v = cam.fy * (yn * S) + cam.cy;
+    return true;
+}
+
+static inline void fish_jac(const Camera& cam, const FishTerms& ft, float J[6]) {
+    // xn = X/Z, yn = Y/Z  =>  d(xn)/dZ = -xn/Z, d(yn)/dZ = -yn/Z
+    J[0] = cam.fx * ft.A * ft.invz;
+    J[1] = cam.fx * ft.B * ft.invz;
+    J[2] = -cam.fx * ft.r * (ft.A * ft.cf + ft.B * ft.sf) * ft.invz;
+    J[3] = cam.fy * ft.B * ft.invz;
+    J[4] = cam.fy * ft.D * ft.invz;
+    J[5] = -cam.fy * ft.r * (ft.B * ft.cf + ft.D * ft.sf) * ft.invz;
+}
+
 bool g_igs_smooth = false;
 int g_igs_active_sh_degree = -1;
 float g_igs_compact_box_mult = 1.0f;
@@ -139,13 +200,51 @@ void build_proj(const Gaussians& g, const Camera& cam, Projection& out) {
         }
 
         p.opacity = sigmoidf_(g.opacity_logit[i]);
-        p.z = Z;
         p.valid = 0;
-        if (Z <= 0.2f) continue;
-
+        // EQUIRECTANGULAR (COLMAP model 17): the panorama sees every direction, so
+        // there is no near-plane cut; the pixel is a longitude/latitude pair and the
+        // Jacobian is the sphere-to-image derivative, not a perspective one.
+        const bool eq = (cam.model == 17);
+        const bool fish = (cam.model == 5);
         const float invz = 1.f / Z, invz2 = invz * invz;
-        p.mx = cam.fx * X * invz + cam.cx;
-        p.my = cam.fy * Y * invz + cam.cy;
+        float J[6];
+        if (eq) {
+            const float nrm = std::sqrt(X * X + Y * Y + Z * Z);
+            if (!(nrm > 1e-6f)) continue;
+            p.z = nrm;
+            const float r2 = std::max(X * X + Z * Z, 1e-12f);
+            const float r = std::sqrt(r2);
+            const float n2 = std::max(r2 + Y * Y, 1e-12f);
+            const float lon = std::atan2(X, Z);
+            const float lat = std::atan2(-Y, r);
+            p.mx = (lon / (2.f * kPi) + 0.5f) * (float)cam.width;
+            p.my = (lat / kPi + 0.5f) * (float)cam.height;
+            const float wl = (float)cam.width / (2.f * kPi);
+            const float hl = (float)cam.height / kPi;
+            J[0] = wl * Z / r2;
+            J[1] = 0.f;
+            J[2] = -wl * X / r2;
+            J[3] = hl * Y * X / (n2 * r);
+            J[4] = -hl * r / n2;
+            J[5] = hl * Y * Z / (n2 * r);
+        } else if (fish) {
+            FishTerms ft;
+            if (!fish_terms(cam, X, Y, Z, ft)) continue;
+            p.z = Z;
+            p.mx = ft.u;
+            p.my = ft.v;
+            if (ft.u < -2.f * (float)cam.width || ft.u > 3.f * (float)cam.width ||
+                ft.v < -2.f * (float)cam.height || ft.v > 3.f * (float)cam.height)
+                continue;   // far outside the fisheye disk: nothing it could paint
+            fish_jac(cam, ft, J);
+        } else {
+            p.z = Z;
+            if (Z <= 0.2f) continue;
+            p.mx = cam.fx * X * invz + cam.cx;
+            p.my = cam.fy * Y * invz + cam.cy;
+            J[0] = cam.fx * invz; J[1] = 0.f;            J[2] = -cam.fx * X * invz2;
+            J[3] = 0.f;           J[4] = cam.fy * invz;  J[5] = -cam.fy * Y * invz2;
+        }
 
         // M = R(quat) * diag(scale),  Sigma3D = M M^T
         float R[9];
@@ -163,10 +262,6 @@ void build_proj(const Gaussians& g, const Camera& cam, Projection& out) {
         float tmp[9], Sc[9];
         mm3(Rc, S3, tmp);
         mm3_ABt(tmp, Rc, Sc);
-
-        // Jacobian of the pinhole projection (2x3)
-        const float J[6] = {cam.fx * invz, 0.f,            -cam.fx * X * invz2,
-                            0.f,           cam.fy * invz,  -cam.fy * Y * invz2};
 
         // Sigma2D = J * Sigma_cam * J^T + 0.3 I
         float JS[6];
@@ -433,15 +528,88 @@ void chain_grads(const Gaussians& g, const Camera& cam, const Projection& pj,
         const float X = Rc[0] * mu[0] + Rc[1] * mu[1] + Rc[2] * mu[2] + cam.t[0];
         const float Y = Rc[3] * mu[0] + Rc[4] * mu[1] + Rc[5] * mu[2] + cam.t[1];
         const float Z = Rc[6] * mu[0] + Rc[7] * mu[1] + Rc[8] * mu[2] + cam.t[2];
+        const bool eqb = (cam.model == 17);
+        const bool fishb = (cam.model == 5);
         const float invz = 1.f / Z, invz2 = invz * invz, invz3 = invz2 * invz;
-        const float J[6] = {cam.fx * invz, 0.f,            -cam.fx * X * invz2,
-                            0.f,           cam.fy * invz,  -cam.fy * Y * invz2};
+        float J[6];
+        float dJ[3][6];
+        if (eqb) {
+            const float r2 = std::max(X * X + Z * Z, 1e-12f);
+            const float r = std::sqrt(r2);
+            const float n2 = std::max(r2 + Y * Y, 1e-12f);
+            const float wl = (float)cam.width / (2.f * kPi);
+            const float hl = (float)cam.height / kPi;
+            const float r2i = 1.f / r2, n2i = 1.f / n2, ri = 1.f / r;
+            J[0] = wl * Z * r2i;
+            J[1] = 0.f;
+            J[2] = -wl * X * r2i;
+            J[3] = hl * Y * X * n2i * ri;
+            J[4] = -hl * r * n2i;
+            J[5] = hl * Y * Z * n2i * ri;
+            const float kx = 1.f - 2.f * X * X * n2i - X * X * r2i;
+            const float kz = 1.f - 2.f * Z * Z * n2i - Z * Z * r2i;
+            const float ky = 1.f - 2.f * Y * Y * n2i;
+            const float g4 = (Y * Y - r2) / (r * n2 * n2);   // common factor of dJ[:,4]
+            // dJ[k][...] = d/d(X,Y,Z)_k of J[...]
+            dJ[0][0] = -2.f * wl * X * Z * r2i * r2i;
+            dJ[0][1] = 0.f;
+            dJ[0][2] = wl * (X * X - Z * Z) * r2i * r2i;
+            dJ[0][3] = hl * Y * n2i * ri * kx;
+            dJ[0][4] = -hl * X * g4;
+            dJ[0][5] = -hl * Y * Z * n2i * ri * X * (2.f * n2i + r2i);
+            dJ[1][0] = 0.f;
+            dJ[1][1] = 0.f;
+            dJ[1][2] = 0.f;
+            dJ[1][3] = hl * X * n2i * ri * ky;
+            dJ[1][4] = 2.f * hl * r * Y * n2i * n2i;
+            dJ[1][5] = hl * Z * n2i * ri * ky;
+            dJ[2][0] = wl * (X * X - Z * Z) * r2i * r2i;
+            dJ[2][1] = 0.f;
+            dJ[2][2] = 2.f * wl * X * Z * r2i * r2i;
+            dJ[2][3] = hl * Y * X * n2i * ri * (-2.f * Z * n2i - Z * r2i);
+            dJ[2][4] = -hl * Z * g4;
+            dJ[2][5] = hl * Y * n2i * ri * kz;
+        } else if (fishb) {
+            FishTerms ft;
+            fish_terms(cam, X, Y, Z, ft);
+            fish_jac(cam, ft, J);
+            // dJ: central differences of the analytic Jacobian (3 extra cheap evaluations)
+            const float sc = std::max(1.f, std::max(std::fabs(X), std::max(std::fabs(Y), std::fabs(Z))));
+            const float he = 1e-3f * sc;
+            for (int kk = 0; kk < 3; kk++) {
+                float a[3] = {X, Y, Z}, bb[3] = {X, Y, Z};
+                a[kk] += he; bb[kk] -= he;
+                FishTerms fa, fb;
+                float Ja[6] = {0, 0, 0, 0, 0, 0}, Jb[6] = {0, 0, 0, 0, 0, 0};
+                if (fish_terms(cam, a[0], a[1], a[2], fa)) fish_jac(cam, fa, Ja);
+                if (fish_terms(cam, bb[0], bb[1], bb[2], fb)) fish_jac(cam, fb, Jb);
+                for (int jj = 0; jj < 6; jj++) dJ[kk][jj] = (Ja[jj] - Jb[jj]) / (2.f * he);
+            }
+        } else {
+            J[0] = cam.fx * invz; J[1] = 0.f;            J[2] = -cam.fx * X * invz2;
+            J[3] = 0.f;           J[4] = cam.fy * invz;  J[5] = -cam.fy * Y * invz2;
+            dJ[0][0] = 0.f; dJ[0][1] = 0.f; dJ[0][2] = -cam.fx * invz2; dJ[0][3] = 0.f; dJ[0][4] = 0.f; dJ[0][5] = 0.f;
+            dJ[1][0] = 0.f; dJ[1][1] = 0.f; dJ[1][2] = 0.f;             dJ[1][3] = 0.f; dJ[1][4] = 0.f; dJ[1][5] = -cam.fy * invz2;
+            dJ[2][0] = -cam.fx * invz2; dJ[2][1] = 0.f; dJ[2][2] = 2.f * cam.fx * X * invz3;
+            dJ[2][3] = 0.f; dJ[2][4] = -cam.fy * invz2; dJ[2][5] = 2.f * cam.fy * Y * invz3;
+        }
 
         // path 1: mean2D position gradient -> camera-space mean
         const float dmx = dm2d[(size_t)i * 2 + 0], dmy = dm2d[(size_t)i * 2 + 1];
-        float dX = dmx * cam.fx * invz;
-        float dY = dmy * cam.fy * invz;
-        float dZ = -(dmx * cam.fx * X + dmy * cam.fy * Y) * invz2;
+        float dX, dY, dZ;
+        if (eqb) {
+            dX = dmx * J[0] + dmy * J[3];
+            dY = dmy * J[4];
+            dZ = dmx * J[2] + dmy * J[5];
+        } else if (fishb) {
+            dX = dmx * J[0] + dmy * J[3];
+            dY = dmx * J[1] + dmy * J[4];
+            dZ = dmx * J[2] + dmy * J[5];
+        } else {
+            dX = dmx * cam.fx * invz;
+            dY = dmy * cam.fy * invz;
+            dZ = -(dmx * cam.fx * X + dmy * cam.fy * Y) * invz2;
+        }
 
         // conic (K) gradients;  K = Sigma2D^{-1}  =>  dL/dSigma2D = -K (dL/dK) K  (symmetric-matrix inner product)
         const float A = p.conic[0], B = p.conic[1], Cc = p.conic[2];
@@ -487,10 +655,6 @@ void chain_grads(const Gaussians& g, const Camera& cam, const Projection& pj,
             for (int a = 0; a < 2; a++)
                 for (int b = 0; b < 3; b++)
                     JS[3 * a + b] = J[3 * a + 0] * Sc[0 + b] + J[3 * a + 1] * Sc[3 + b] + J[3 * a + 2] * Sc[6 + b];
-            const float dJ[3][6] = {
-                {0.f, 0.f, -cam.fx * invz2, 0.f, 0.f, 0.f},
-                {0.f, 0.f, 0.f, 0.f, 0.f, -cam.fy * invz2},
-                {-cam.fx * invz2, 0.f, 2.f * cam.fx * X * invz3, 0.f, -cam.fy * invz2, 2.f * cam.fy * Y * invz3}};
             float contrib[3] = {0.f, 0.f, 0.f};
             for (int k = 0; k < 3; k++) {
                 float AS[6];  // dJ_k * Sc

@@ -66,6 +66,10 @@ bool read_cameras_bin(const std::string& path, std::vector<ColmapCamera>& out, s
             c.fx = (float)params[0]; c.fy = (float)params[1]; c.cx = (float)params[2]; c.cy = (float)params[3];
         } else if (mid == 0) {   // SIMPLE_PINHOLE
             c.fx = c.fy = (float)params[0]; c.cx = (float)params[1]; c.cy = (float)params[2];
+        } else if (mid == 5) {  // OPENCV_FISHEYE: fx, fy, cx, cy, k1, k2, k3, k4
+            c.fx = (float)params[0]; c.fy = (float)params[1];
+            c.cx = (float)params[2]; c.cy = (float)params[3];
+            for (int q = 0; q < 4; q++) c.k[q] = (float)params[4 + q];
         } else if (mid == 17) {  // EQUIRECTANGULAR: params are (W, H); the kernel derives all
                                  // projection terms from width/height, so no focal is used.
             c.fx = c.fy = 0.0f;

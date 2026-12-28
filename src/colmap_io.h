@@ -8,6 +8,7 @@ struct ColmapCamera {
     int id = 0, model = 0;
     int width = 0, height = 0;
     float fx = 0, fy = 0, cx = 0, cy = 0;
+    float k[4] = {0, 0, 0, 0};   // OPENCV_FISHEYE k1..k4
 };
 
 struct ColmapImage {

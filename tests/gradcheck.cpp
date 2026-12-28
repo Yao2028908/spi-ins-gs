@@ -10,11 +10,23 @@
 #include <random>
 #include <vector>
 
+static bool g_eq_mode = false;    // EQUIRECTANGULAR camera (COLMAP model 17) instead of pinhole
+static bool g_fish_mode = false;  // OPENCV_FISHEYE camera (COLMAP model 5)
+
 static Camera make_cam(int W, int H) {
     Camera c;
     c.width = W; c.height = H;
-    c.fx = 1.2f * W; c.fy = 1.2f * W;
-    c.cx = W * 0.5f; c.cy = H * 0.5f;
+    if (g_eq_mode) {
+        c.model = 17;                 // EQUIRECTANGULAR: params are (W,H), no focal
+    } else if (g_fish_mode) {
+        c.model = 5;                  // OPENCV_FISHEYE, focal ratio from the Insta360 capture
+        c.fx = 0.27f * W; c.fy = 0.27f * W;
+        c.cx = W * 0.5f; c.cy = H * 0.5f;
+        c.k[0] = 0.0307f; c.k[1] = 0.0062f; c.k[2] = -0.00076f; c.k[3] = -0.00082f;
+    } else {
+        c.fx = 1.2f * W; c.fy = 1.2f * W;
+        c.cx = W * 0.5f; c.cy = H * 0.5f;
+    }
     const float yaw = 0.21f, pitch = -0.12f, roll = 0.05f;
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const float cp = std::cos(pitch), sp = std::sin(pitch);
@@ -26,7 +38,9 @@ static Camera make_cam(int W, int H) {
     mm3(Rz, Ry, t1);
     mm3(t1, Rx, R);
     for (int i = 0; i < 9; i++) c.R[i] = R[i];
-    c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 6.0f;
+    if (g_eq_mode)        { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 0.0f; }
+    else if (g_fish_mode) { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 4.0f; }
+    else                  { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 6.0f; }
     return c;
 }
 
@@ -35,11 +49,13 @@ static Gaussians make_gauss(int n, unsigned seed, int sh_degree) {
     std::uniform_real_distribution<float> u(-1.f, 1.f);
     Gaussians g;
     g.alloc(n, sh_degree);
+    const float ms = (g_eq_mode || g_fish_mode) ? 2.5f : 0.30f;
+    const float ls0 = (g_eq_mode || g_fish_mode) ? 0.6f : 0.16f;
     for (int i = 0; i < n; i++) {
-        g.mean[3 * i + 0] = 0.30f * u(rng);
-        g.mean[3 * i + 1] = 0.30f * u(rng);
-        g.mean[3 * i + 2] = 0.30f * u(rng);
-        for (int k = 0; k < 3; k++) g.log_scale[3 * i + k] = std::log(0.16f) + 0.25f * u(rng);
+        g.mean[3 * i + 0] = ms * u(rng);
+        g.mean[3 * i + 1] = ms * u(rng);
+        g.mean[3 * i + 2] = ms * u(rng);
+        for (int k = 0; k < 3; k++) g.log_scale[3 * i + k] = std::log(ls0) + 0.25f * u(rng);
         for (int k = 0; k < 4; k++) g.quat[4 * i + k] = (k == 0 ? 1.f : 0.f) + 0.3f * u(rng);
         g.opacity_logit[i] = 0.35f * u(rng);
         for (int k = 0; k < 3; k++) g.f_dc[3 * i + k] = 0.6f * u(rng);
@@ -82,7 +98,8 @@ static const char* group_name(int gr) {
 }
 
 static int run_case(const Case& tc) {
-    const int W = 40, H = 30;
+    const int W = (g_eq_mode || g_fish_mode) ? 256 : 40;
+    const int H = g_eq_mode ? 128 : (g_fish_mode ? 256 : 30);
     Camera cam = make_cam(W, H);
     Gaussians base = make_gauss(tc.N, tc.seed, tc.sh_degree);
     LossConfig lc;
@@ -164,7 +181,9 @@ static int run_case(const Case& tc) {
     return 1;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && argv[1][0] == 'e') { g_eq_mode = true; std::printf("MODE: equirectangular (COLMAP 17)\n"); }
+    if (argc > 1 && argv[1][0] == 'f') { g_fish_mode = true; std::printf("MODE: opencv-fisheye (COLMAP 5)\n"); }
     std::vector<Case> cases = {
         {1234u, 1, 0, 0.0f},   // baseline: SH0, L1
         {7u, 2, 1, 0.0f},      // SH1

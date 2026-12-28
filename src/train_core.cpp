@@ -378,6 +378,17 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
     std::vector<StructureTensorMap> st_maps((size_t)ncam);
     bool st_ok = last_structure_iter > 0 && o.freq_stats_interval > 0 && g.n > 0;
     if (st_ok) {
+        // The structure-tensor split works in normalized pinhole coordinates (tan_half_fov from
+        // fx), which is meaningless for equirect / fisheye. Keep the plain 3DGS densifier instead.
+        for (int i = 0; i < ncam; i++)
+            if (cam_is_wide(cams[(size_t)i].model)) {
+                st_ok = false;
+                if (cfg.verbose)
+                    std::printf("[upstream] structure densify off: wide camera model (equirect / fisheye)\n");
+                break;
+            }
+    }
+    if (st_ok) {
         const double st0 = now_seconds();
 #ifdef IGS_WITH_CUDA
         // upstream runs the structure-tensor kernels on CUDA: use the GPU port with the cuda backend

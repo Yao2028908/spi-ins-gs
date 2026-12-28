@@ -181,6 +181,8 @@ static bool load_scene(const std::string& scene_dir, Scene& sc, std::string* err
         Camera c;
         c.width = cc.width; c.height = cc.height;
         c.fx = cc.fx; c.fy = cc.fy; c.cx = cc.cx; c.cy = cc.cy;
+        c.model = cc.model;
+        for (int q = 0; q < 4; q++) c.k[q] = cc.k[q];
         for (int k = 0; k < 9; k++) c.R[k] = im.R[k];
         for (int k = 0; k < 3; k++) c.t[k] = im.t[k];
         all_cams[idx] = c;
@@ -496,6 +498,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     const bool up_mode = (algo == "upstream");
+    if (up_mode) {
+        for (const auto& c : sc.cams)
+            if (cam_is_wide(c.model)) {
+                std::fprintf(stderr,
+                             "error: --algo upstream is the verbatim InstantGS pinhole rasterizer and cannot render "
+                             "equirect(17) / fisheye(5) cameras; rerun with --algo native\n");
+                return 1;
+            }
+    } else {
+        int wide = 0;
+        for (const auto& c : sc.cams)
+            if (cam_is_wide(c.model)) wide++;
+        if (wide > 0)
+            std::fprintf(stderr, "[train] wide cameras: %d/%zu images use equirect/fisheye (native backend)\n", wide,
+                         sc.cams.size());
+    }
 
     const std::string init_ply = o.get_str("init-ply", "");
     const bool has_sh_opt = o.has("sh-degree");
