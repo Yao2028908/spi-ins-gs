@@ -1,0 +1,80 @@
+name: build-windows-spirula-instantgs
+
+# Builds spirula.exe for Windows (Vulkan backend, full GUI/SfM) with the
+# InstantGS trainer hook patched into the GUI's training path:
+# when an igs-native.exe sits beside spirula.exe, the GUI's Train button runs
+# InstantGS instead of the built-in step loop.
+#
+# Artifact: spirula-windows-instantgs (spirula.exe). Feed it to
+# build-windows-studio-cuda.yml (prebuilt spirula) to assemble the single exe.
+
+on:
+  workflow_dispatch:
+    inputs:
+      spirula_ref:
+        description: "spirula-studio branch/tag/sha to build"
+        required: false
+        default: "main"
+
+jobs:
+  build-spirula:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch spirula source
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "${{ inputs.spirula_ref }}" \
+            https://gh-proxy.com/https://github.com/harry7557558/spirula-studio spirula-src \
+            || git clone --depth 1 \
+            https://gh-proxy.com/https://github.com/harry7557558/spirula-studio spirula-src
+          cd spirula-src
+          git log -1 --format='%H %cd'
+          grep -n 'SS_VERSION' cmake/SsOptions.cmake | head -2
+
+      - name: Apply the InstantGS trainer patch
+        shell: bash
+        run: |
+          cp patches/spirula-external-trainer/TrainRunner.h spirula-src/src/app/gui/TrainRunner.h
+          cp patches/spirula-external-trainer/TrainRunner.cpp spirula-src/src/app/gui/TrainRunner.cpp
+          echo "--- patched markers:"
+          grep -c "run_external_train" spirula-src/src/app/gui/TrainRunner.cpp
+          grep -c "find_external_trainer" spirula-src/src/app/gui/TrainRunner.cpp
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/1.3.290.0/windows/VulkanSDK-1.3.290.0-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile vsdk.exe
+          Start-Process -FilePath .\vsdk.exe -ArgumentList "/S" -Wait -NoNewWindow
+          if (-not $env:VULKAN_SDK) {
+            $cand = Get-ChildItem "C:\VulkanSDK" -Directory | Select-Object -Last 1
+            if ($cand) { echo "VULKAN_SDK=$($cand.FullName)" >> $env:GITHUB_ENV }
+          } else {
+            echo "VULKAN_SDK=$env:VULKAN_SDK" >> $env:GITHUB_ENV
+          }
+          echo "resolved: $env:VULKAN_SDK"
+
+      - name: Build spirula.exe (Vulkan backend)
+        shell: cmd
+        env:
+          SS_BUILD_JOBS: "4"
+        run: |
+          cd spirula-src
+          call build_develop.bat -DSS_BACKEND=vulkan -DSS_ENABLE_PATENTED=ON --warnings-at-end
+          if errorlevel 1 exit /b 1
+          dir build_vulkan\spirula.exe
+
+      - name: Verify the binary
+        shell: bash
+        run: |
+          ls -lh spirula-src/build_vulkan/spirula.exe
+          strings -a spirula-src/build_vulkan/spirula.exe 2>/dev/null | grep -c "igs-native" || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spirula-windows-instantgs
+          path: spirula-src/build_vulkan/spirula.exe
+          if-no-files-found: error
