@@ -39,7 +39,7 @@ static Camera make_cam(int W, int H) {
     mm3(t1, Rx, R);
     for (int i = 0; i < 9; i++) c.R[i] = R[i];
     if (g_eq_mode)        { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 0.0f; }
-    else if (g_fish_mode) { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 4.0f; }
+    else if (g_fish_mode) { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 6.0f; }
     else                  { c.t[0] = 0.0f; c.t[1] = 0.0f; c.t[2] = 6.0f; }
     return c;
 }
@@ -49,8 +49,10 @@ static Gaussians make_gauss(int n, unsigned seed, int sh_degree) {
     std::uniform_real_distribution<float> u(-1.f, 1.f);
     Gaussians g;
     g.alloc(n, sh_degree);
-    const float ms = (g_eq_mode || g_fish_mode) ? 2.5f : 0.30f;
-    const float ls0 = (g_eq_mode || g_fish_mode) ? 0.6f : 0.16f;
+    // fisheye: keep every splat well inside the lens circle (theta < 25 deg) so the
+    // finite-difference probe never straddles the circular FOV boundary.
+    const float ms = g_eq_mode ? 2.5f : (g_fish_mode ? 1.2f : 0.30f);
+    const float ls0 = g_eq_mode ? 0.6f : (g_fish_mode ? 0.35f : 0.16f);
     for (int i = 0; i < n; i++) {
         g.mean[3 * i + 0] = ms * u(rng);
         g.mean[3 * i + 1] = ms * u(rng);
