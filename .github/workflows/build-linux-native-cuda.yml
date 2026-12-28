@@ -1,0 +1,49 @@
+name: build-linux-native-cuda
+# Compile the NATIVE igs-native trainer for Linux x64 (C++/CUDA, torch-free).
+# This backend carries the wide-camera support: PINHOLE(1) / OPENCV_FISHEYE(5) /
+# EQUIRECTANGULAR(17).  Artifact: igs-native-linux-x64 (bin/igs-native-cuda).
+# The Linux studio bundle repack (tools/repack_linux.py) swaps this binary into
+# the base SPGSSFX1 bundle.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit 12.8
+        uses: Jimver/cuda-toolkit@master
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+
+      - name: Show toolchain
+        run: |
+          export CUDA_HOME="${CUDA_PATH:-/usr/local/cuda}"
+          $CUDA_HOME/bin/nvcc --version
+          g++ --version | head -1
+
+      - name: Build native CUDA trainer (bin/igs-native-cuda)
+        run: |
+          set -euo pipefail
+          export CUDA_HOME="${CUDA_PATH:-/usr/local/cuda}"
+          export PATH="$CUDA_HOME/bin:$PATH"
+          make clean || true
+          make cuda
+          ls -l bin/igs-native-cuda
+          file bin/igs-native-cuda
+
+      - name: Sanity-check wide-camera strings
+        run: |
+          set -euo pipefail
+          strings bin/igs-native-cuda | grep -E "wide cameras|falling back to --algo native" || { echo "missing wide-camera strings"; exit 1; }
+
+      - name: Upload native CUDA binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: igs-native-linux-x64
+          path: bin/igs-native-cuda
+          if-no-files-found: error
