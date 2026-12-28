@@ -53,7 +53,7 @@ jobs:
       - name: Setup MSVC
         if: inputs.igs_native_from_run == ''
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Build igs-native.exe (Windows CUDA, native backend: equirect + fisheye)
+      - name: Build igs-native.exe (Windows CUDA native backend, equirect + fisheye)
         if: inputs.igs_native_from_run == ''
         shell: cmd
         run: |
