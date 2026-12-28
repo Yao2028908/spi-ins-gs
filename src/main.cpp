@@ -497,16 +497,23 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: unknown --algo %s (native|upstream)\n", algo.c_str());
         return 1;
     }
-    const bool up_mode = (algo == "upstream");
+    bool up_mode = (algo == "upstream");
     if (up_mode) {
+        int wide = 0;
         for (const auto& c : sc.cams)
-            if (cam_is_wide(c.model)) {
-                std::fprintf(stderr,
-                             "error: --algo upstream is the verbatim InstantGS pinhole rasterizer and cannot render "
-                             "equirect(17) / fisheye(5) cameras; rerun with --algo native\n");
-                return 1;
-            }
-    } else {
+            if (cam_is_wide(c.model)) wide++;
+        if (wide > 0) {
+            // The verbatim InstantGS upstream kernel is pinhole-only.  Hard-failing here would
+            // make a GUI "Train" button unusable on .insv/.360 data, so degrade to the native
+            // rasterizer instead (it implements equirect/fisheye on the host side).
+            std::fprintf(stderr,
+                         "[train] --algo upstream is pinhole-only, but %d/%zu cameras are equirect/fisheye; "
+                         "falling back to --algo native\n",
+                         wide, sc.cams.size());
+            up_mode = false;
+        }
+    }
+    if (!up_mode) {
         int wide = 0;
         for (const auto& c : sc.cams)
             if (cam_is_wide(c.model)) wide++;

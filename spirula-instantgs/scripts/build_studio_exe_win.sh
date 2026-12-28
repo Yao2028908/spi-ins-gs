@@ -71,7 +71,7 @@ if [ -d "$RUNTIME_DIR" ]; then
 fi
 printf '%s\r\n' "$VERSION" > "$STAGE/VERSION.txt"
 "$SPGS_EXE" --version 2>/dev/null | head -1 | sed 's/^spgs //' | tr -d '\r' > "$STAGE/spgs.version" || printf '0.3.0\n' > "$STAGE/spgs.version"
-printf 'igs-native 0.6.0 (torch-free; verbatim InstantGS upstream core; CUDA 12.8 static, sm_80/86/89/90/100/120 + PTX)\n' > "$STAGE/igs-native.version"
+printf 'igs-native 0.6.1 (torch-free; native rasterizer: pinhole + equirect(17) + fisheye(5); CUDA 12.8 static, sm_80/86/89/90/100/120 + PTX)\n' > "$STAGE/igs-native.version"
 printf '2026.12.15 (3b01378)\n' > "$STAGE/spirula.version"
 
 cp "$CACHE/ffmpeg_x/LICENSE.txt" "$STAGE/licenses/ffmpeg-LICENSE.txt" 2>/dev/null || true
