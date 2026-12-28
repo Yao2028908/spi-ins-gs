@@ -46,16 +46,18 @@ jobs:
       - name: Install Vulkan SDK
         shell: pwsh
         run: |
-          $url = "https://sdk.lunarg.com/sdk/download/1.3.290.0/windows/VulkanSDK-1.3.290.0-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile vsdk.exe
-          Start-Process -FilePath .\vsdk.exe -ArgumentList "/S" -Wait -NoNewWindow
-          if (-not $env:VULKAN_SDK) {
-            $cand = Get-ChildItem "C:\VulkanSDK" -Directory | Select-Object -Last 1
-            if ($cand) { echo "VULKAN_SDK=$($cand.FullName)" >> $env:GITHUB_ENV }
-          } else {
-            echo "VULKAN_SDK=$env:VULKAN_SDK" >> $env:GITHUB_ENV
-          }
-          echo "resolved: $env:VULKAN_SDK"
+          $url = "https://sdk.lunarg.com/sdk/download/1.4.304.0/windows/VulkanSDK-1.4.304.0-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile vsdk.exe -UseBasicParsing
+          Write-Host "installer bytes: $((Get-Item vsdk.exe).Length)"
+          $p = Start-Process -FilePath .\vsdk.exe -ArgumentList "/S" -Wait -PassThru
+          Write-Host "installer exit: $($p.ExitCode)"
+          $dirs = @()
+          if (Test-Path "C:\VulkanSDK") { $dirs = Get-ChildItem "C:\VulkanSDK" -Directory }
+          if ($dirs.Count -eq 0) { throw "Vulkan SDK not installed (no C:\VulkanSDK\*)" }
+          $sdk = ($dirs | Select-Object -Last 1).FullName
+          Write-Host "resolved VULKAN_SDK=$sdk"
+          echo "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          echo "VULKAN_SDK=$sdk\Bin" >> $env:GITHUB_PATH
 
       - name: Build spirula.exe (Vulkan backend)
         shell: cmd
