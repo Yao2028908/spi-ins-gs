@@ -29,7 +29,7 @@
 #include "structure.h"
 #include "train_core.h"
 
-static const char* kVersion = "0.5.0";
+static const char* kVersion = "0.6.1";
 
 static void print_usage() {
     std::printf(
@@ -348,7 +348,8 @@ int main(int argc, char** argv) {
     if (argc < 2) { print_usage(); return 1; }
     const std::string cmd = argv[1];
     if (cmd == "version" || cmd == "--version") {
-        std::printf("igs-native %s (torch-free; tiled CPU/CUDA rasterizer, SH 0-3, D-SSIM, densify, warmup, PLY read/write)\n",
+        std::printf("igs-native %s (torch-free; tiled CPU/CUDA rasterizer, pinhole + equirect(17) + fisheye(5), "
+                    "SH 0-3, D-SSIM, densify, warmup, PLY read/write)\n",
                     kVersion);
         return 0;
     }
