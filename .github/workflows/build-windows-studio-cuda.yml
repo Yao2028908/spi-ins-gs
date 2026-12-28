@@ -53,14 +53,12 @@ jobs:
       - name: Setup MSVC
         if: inputs.igs_native_from_run == ''
         uses: ilammy/msvc-dev-cmd@v1
-      - name: Build igs-native.exe (Windows CUDA, verbatim InstantGS upstream core)
+      - name: Build igs-native.exe (Windows CUDA, native backend: equirect + fisheye)
         if: inputs.igs_native_from_run == ''
         shell: cmd
         run: |
-          call scripts\build_windows_cuda.bat
-          if not exist bin mkdir bin
-          copy /Y build_win\igs-upstream.exe bin\igs-native.exe
-          dir build_win\igs-upstream.exe bin\igs-native.exe
+          call scripts\build_windows_native_cuda.bat
+          dir bin\igs-native.exe
 
       - name: Fetch prebuilt spirula.exe / ffmpeg.exe
         shell: bash
