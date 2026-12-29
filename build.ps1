@@ -58,12 +58,12 @@ foreach ($f in @("pipeline", "export", "image", "main")) {
 
 # link with link.exe (static CRT + static libjpeg-turbo)
 $exe = Join-Path $out "flashsfm_sfm.exe"
-$jpgLibs = Get-ChildItem $vcpkgLib -Filter "*.lib" |
-  Where-Object { $_.Name -match '(?i)turbojpeg|^jpeg\.lib$|spng|^zlib' } |
-  ForEach-Object { $_.FullName }
+# every static library vcpkg installed for libjpeg-turbo[turbojpeg] (jpeg, turbojpeg, spng, zlib)
+$jpgLibs = Get-ChildItem $vcpkgLib -Filter "*.lib" | ForEach-Object { $_.FullName }
 if (-not ($jpgLibs | Where-Object { $_ -match '(?i)turbojpeg' })) {
   throw "TurboJPEG import/static library not found in $vcpkgLib; install libjpeg-turbo[turbojpeg]:x64-windows-static"
 }
+Write-Host ("vcpkg libs: " + (($jpgLibs | ForEach-Object { Split-Path $_ -Leaf }) -join ", "))
 $linkArgs = @("/NOLOGO", "/OUT:$exe", "/LIBPATH:$cudaLib", "/LIBPATH:$vcpkgLib") + $objs +
   @("cublas.lib", "cusolver.lib", "cudart.lib") + $jpgLibs
 & link.exe @linkArgs
