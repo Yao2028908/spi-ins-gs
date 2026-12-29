@@ -481,12 +481,19 @@ struct Solver {
     DBuf<int> cnt_raw;
     cnt_raw.zero(N);
     DBuf<uint8_t> gray;
-    gray.ensure((size_t)B * im.H * im.W);
+    if (!im.device)
+      gray.ensure((size_t)B * im.H * im.W);
     DBuf<float2> dummy; // not used
     for (int i = 0; i < N; i += B) {
       int n = std::min(B, N - i);
-      gpu_h2d(gray.p, im.pinned + (size_t)i * im.H * im.W, (size_t)n * im.H * im.W);
-      fs_sift_run(ctx, gray.p, size2_d.p + i, n, i, kp_in.p, desc_u8.p, cnt_raw.p, C.peak, 10.0f, 2);
+      const uint8_t *src;
+      if (im.device) {
+        src = im.device + (size_t)i * im.H * im.W;
+      } else {
+        gpu_h2d(gray.p, im.pinned + (size_t)i * im.H * im.W, (size_t)n * im.H * im.W);
+        src = gray.p;
+      }
+      fs_sift_run(ctx, src, size2_d.p + i, n, i, kp_in.p, desc_u8.p, cnt_raw.p, C.peak, 10.0f, 2);
       gpu_sync();
     }
     fs_sift_destroy(ctx);

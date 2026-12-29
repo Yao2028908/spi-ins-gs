@@ -72,13 +72,15 @@ struct Result {
   double seconds = 0;
 };
 
-// Input images: decoded to pinned host memory, uploaded to the GPU batch by batch.
+// Input images: either decoded to pinned host memory (image folder) or already resident on the GPU
+// as N * H * W grayscale frames (direct video input decoded with NVDEC and CUDA resampling).
 struct Images {
   std::vector<std::string> names;
   std::vector<std::string> paths;
   std::vector<ImageSize> size;
   int W = 0, H = 0;
-  uint8_t *pinned = nullptr;  // N * H * W grayscale, row-padded to W
+  uint8_t *pinned = nullptr;  // N * H * W grayscale, row-padded to W (image folder mode)
+  uint8_t *device = nullptr;  // N * H * W grayscale on the GPU (video mode; pinned is null)
   Images() = default;
   explicit Images(const std::string &folder);
   ~Images();

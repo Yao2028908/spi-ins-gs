@@ -213,6 +213,8 @@ Images::Images(const std::string &folder) {
 Images::~Images() {
   if (pinned)
     cudaFreeHost(pinned);
+  if (device)
+    cudaFree(device);
 }
 
 }  // namespace fsfm

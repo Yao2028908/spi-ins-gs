@@ -54,7 +54,8 @@ Compile-Cpp "csrc\ra.cpp" "csrc_ra"
 
 # C++ SfM core
 Compile-Cu "cpp\gpu_ops.cu" "gpu_ops"
-foreach ($f in @("pipeline", "export", "image", "main")) {
+Compile-Cu "cpp\video_gpu.cu" "video_gpu"
+foreach ($f in @("pipeline", "export", "image", "main", "video")) {
   Compile-Cpp "cpp\$f.cpp" "cpp_$f"
 }
 
