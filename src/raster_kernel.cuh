@@ -26,6 +26,9 @@ static IgsDim3 blockIdx, blockDim, threadIdx;
 static inline void atomicAdd(float* p, float v) { *p += v; }
 static inline void atomicOr(unsigned int* p, unsigned int v) { *p |= v; }
 static inline void atomicAdd(double* p, double v) { *p += v; }
+// minimal shims so the block-level kernels also compile in the CPU simulation builds
+#define __shared__ static
+static inline void __syncthreads() {}
 #define IGS_DEVICE
 #define IGS_DEVICE_FN inline
 #endif
@@ -40,7 +43,7 @@ static const int kMaxStack = 96;  // max Gaussians blended per pixel in this ker
 // words. Producing them here means the backward kernel runs ONE pass instead of a forward pass plus
 // a reverse pass, and its serial transmittance chain is computed only once per view.
 #ifndef IGS_AUX_C
-#define IGS_AUX_C 1024                // must equal IGS_BWD_C
+#define IGS_AUX_C 2048                // must equal IGS_BWD_C
 #define IGS_AUX_NCH 1                 // must equal IGS_BWD_NCH (IGS_BWD_CAP / IGS_BWD_C)
 #define IGS_AUX_CAP (IGS_AUX_C * IGS_AUX_NCH)  // must equal IGS_BWD_CAP
 #endif

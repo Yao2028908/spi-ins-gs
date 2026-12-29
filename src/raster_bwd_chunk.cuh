@@ -30,8 +30,8 @@
 
 #ifndef IGS_CUDA_SIM
 
-#define IGS_BWD_CAP 1024    // max tile-list length handled here (longer lists use the ref path)
-#define IGS_BWD_C 1024      // slots per chunk (single chunk = no boundary values); larger chunks -> fewer Tbnd rows -> SMEM for 2 sred buffers
+#define IGS_BWD_CAP 2048    // max tile-list length handled here (longer lists use the ref path)
+#define IGS_BWD_C 2048      // slots per chunk (single chunk = no boundary values); larger chunks -> fewer Tbnd rows -> SMEM for 2 sred buffers
 #define IGS_BWD_NCH (IGS_BWD_CAP / IGS_BWD_C)
 #define IGS_BWD_F 11
 // #define IGS_EXT_VERIFY 1
@@ -321,6 +321,9 @@ raster_kernel_tile_backward_chunk(int W, int H, int tiles_x, const int* __restri
                     }
                 }
             }
+#ifdef IGS_BWD_NORED
+            (void)0;  // timing-only ablation: skip staging + reduction + atomics
+#else
 #ifndef IGS_BWD_LEGACY_SHUFFLE
             // Transposed reduction: park the 11 partials in SMEM, then let the 8 warps of the block
             // split the 11 fields (1-2 fields each). Per slot that is 55 shuffles for the whole block
@@ -393,6 +396,7 @@ raster_kernel_tile_backward_chunk(int W, int H, int tiles_x, const int* __restri
             }
 #endif  // IGS_BWD_NOSHUFFLE
 #endif  // IGS_BWD_LEGACY_SHUFFLE
+#endif  // IGS_BWD_NORED
         }
     }
 #endif  // IGS_BWD_P1ONLY

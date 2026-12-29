@@ -268,3 +268,70 @@ pass1 的瓶颈是 cull + expf 本身。
 > 记录一次误判：中途我曾把“BALLOT=0 时 ref vs chunk 相对误差 1.01”判断成原版内核的 bug，
 > 实际是我把原分支 `int stp = kb;` 重排成块内局部变量、遮蔽了外层变量，pass2 拿不到 stp。
 > 修正后原版路径恢复 3e-6。教训：重排 pass1/pass2 共享变量前先确认作用域。
+
+## 2026-12-29 (later): 两个结构性瓶颈 —— 长列表慢路径、配对排序
+
+### 1) 24% 的采样对一直在跑最慢的反向内核
+
+`IGS_BWD_CAP = 1024` 之外，`raster_kernel_tile_backward_chunk` 直接退回
+`igs_pixel_backward_full`（逐像素 + 每 pair 11 次全局原子）。用 `IGS_STP_DUMP=1` 把某一视角的
+`stp` + `toff` 落盘统计（insv50_pin，1200²，268k 高斯）：
+
+| CAP | 超限瓦片 | 超限瓦片里的采样对占比 |
+|---|---|---|
+| 1024 | 394 (7.0%) | **24.4%** |
+| 2048 | 78 (1.4%) | 7.95% |
+| 4096 | 1 | 0.16% |
+| 8192 | 0 | 0 |
+
+把 CAP 与 chunk 尺寸同时提到 2048（`IGS_AUX_C` 必须同步，`static_assert` 会拦）：
+
+- 200 iter，insv50，全分辨率，AUX=1：**17.5 s → 10.69 s**（1.64×），loss 0.3014 不变。
+- 每视角：backward **4.90 → 2.13 ms**。
+
+推论：这个内核的分块路径本身没问题，问题是"列表一长就退化成原子散写"，属于设计缺陷而不是调参。
+
+### 2) tile 配对根本不需要排序
+
+旧路径：`k_tfill` 用 per-tile `atomicAdd(cursor)` 散写 `(tile<<32 | depth_rank)` 键，再跑
+`cub::DeviceRadixSort::SortPairs`（64 bit，8 趟）。实测 insv50 1200²、2.6M 对：
+`k_tfill` **1.13 ms** + radix **0.67 ms**，全是结构开销。
+
+新路径（`IGS_TILE_BAND`，默认 1<<10）：`order[k]` 本身就是深度序，于是按 `k >> shift` 把
+每个瓦片的列表切成"深度带"，只做前缀不做排序：
+
+1. `k_bcount`：per-(tile, band) 计数（原子争用从每瓦片 466 次降到每桶 ~1.8 次）。
+2. `k_bscan`：每瓦片一个 block，SMEM 里扫 256 宽的 Hillis-Steele，带进位。
+3. `k_badd`：加上瓦片级全局基址（`toff` 复用上一步 InclusiveSum 的结果，省掉第二次 scan 和 D2H 同步）。
+4. `k_bfill`：`gid[boff[b*ntiles+t] + atomicAdd(cur,1)]`。
+
+布局改成 **band-major**（`idx = b*ntiles + t`），这样一次 bbox 行扫描里 `(tile,band)` 槽位连续。
+
+实测（每视角，事件计时，第 100 视角）：
+
+| 步骤 | ms |
+|---|---|
+| memset + k_bcount | 0.172 |
+| k_bscan | 0.016 |
+| k_badd + memset | 0.007 |
+| **k_bfill** | **0.950** |
+
+`k_bfill` 的 0.95 ms 已经贴着访存下限：把原子去掉（`-DIGS_BFILL_NOATOMIC`）、把写改成顺序
+（`-DIGS_BFILL_SEQ`）都是 0.95 ms —— 说明 260 万次 4B 散写本身就是墙，不是原子延迟。
+
+端到端 A/B（200 iter，各两轮）：
+
+| 分箱 | 时间 | loss | 高斯数 | PSNR(100 视角) |
+|---|---|---|---|---|
+| 旧 scatter + radix | 10.59 / 10.48 s | 0.3011 / 0.3013 | 268k | 17.173 |
+| **band-prefix** | **9.43 / 9.53 s** | 0.2974 / 0.2984 | 307k | 17.157 |
+
+深度带把瓦片内深度序松弛到 1024 个秩以内，PSNR/SSIM 与精确排序持平（17.173 vs 17.157 / 0.5244 vs 0.5244）。
+
+### 累计
+
+insv50_pin，1200²，200 iter，`IGS_FULLRES=1 IGS_FWD_AUX=1`：**17.5 s → 9.4 s（1.86×）**。
+当前每视角分解：tilebin 1.36（其中 fill 0.95 是下限）、forward 1.73、backward 1.99、loss 0.14。
+
+`make check`：`ALL PASS (upstream_check)` / `ALL PASS (gradcheck_loss_up)` / `STRUCTURE_CHECK PASS`；
+`bwd_ab 1200 1200 20000 7 single 1` 的 `ref vs chunk_aux` 仍是 rel≈4e-6（与改动前同量级）。

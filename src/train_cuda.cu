@@ -347,6 +347,8 @@ struct GpuUpstreamSession::Impl {
     // tiles
     int *tcnt = nullptr, *tcur = nullptr, *toff = nullptr;
     int tiles_cap = 0;
+    int *bcnt = nullptr, *bcur = nullptr;  // band counters / band cursors (tile-major, nbands each)
+    int bands_cap = 0, bands_cur = 0;
     unsigned long long *pkey = nullptr, *pkey2 = nullptr;
     int *pval = nullptr, *pval2 = nullptr;  // pval2 = tile_gid
     int pairs_cap = 0;
@@ -513,6 +515,14 @@ struct GpuUpstreamSession::Impl {
         }
         return ok;
     }
+    bool reserve_bands(int bands) {  // bands = ntiles * nbands
+        if (bands <= bands_cap && bcnt) return true;
+        rel(bcnt); rel(bcur);
+        const size_t n = (size_t)(bands > 0 ? bands : 1);
+        const bool ok = alloc(bcnt, n) && alloc(bcur, n);
+        if (ok) bands_cap = bands;
+        return ok;
+    }
     bool reserve_pairs(int total) {
         if (total <= pairs_cap && pkey) return true;
         rel(pkey); rel(pkey2); rel(pval); rel(pval2);
@@ -592,6 +602,7 @@ struct GpuUpstreamSession::Impl {
         rel(rad); rel(op); rel(r0); rel(r1); rel(r2); rel(zz); rel(valid);
         rel(skey); rel(skey2); rel(sval); rel(sval2);
         rel(tcnt); rel(tcur); rel(toff); rel(pkey); rel(pkey2); rel(pval); rel(pval2);
+        rel(bcnt); rel(bcur);
         rel(out); rel(dout); rel(gt);
         rel(dcol); rel(dop); rel(dm2d); rel(dconic); rel(dm2dabs); rel(hit);
         rel(gmean); rel(gls); rel(gquat); rel(gopac); rel(gdc); rel(grest);
@@ -745,6 +756,98 @@ __global__ void k_tfill(int N, int tx_n, int ty_n, const float* mx, const float*
             const int pos = offs[t] + atomicAdd(&cursor[t], 1);  // global scatter position
             keys[pos] = ((unsigned long long)(unsigned)t << 32) | (unsigned)k;
             vals[pos] = i;
+        }
+    }
+}
+
+
+// ---- band-prefix tile binning (no radix sort, no per-tile cursor contention) ----------------
+// The old path scattered (tile<<32 | depth_rank) keys with an atomicAdd cursor per tile and then
+// ran a 64-bit cub radix sort over every (tile, gaussian) pair: measured 1.13 ms scatter + 0.67 ms
+// sort per 1200^2 view at 2.6M pairs. Both costs are structural, not tuning.
+//
+// New path: the gaussian loop index k is already dense and depth-sorted (order[k]), so a tile list
+// is depth-ordered as long as the entries are bucketed by k / BND. Per-(tile, band) counters make
+// the cursor atomic contention-free (~1.8 hits per counter instead of ~466 per tile), and the
+// per-tile band offsets come from a per-tile scan, so no sort is needed at all.
+__global__ void k_bcount(int N, int tx_n, int ty_n, const float* mx, const float* my, const float* rad,
+                         const int* valid, const int* order, int inv_bnd, int nbands, int* __restrict__ cnt) {
+    const int nt = tx_n * ty_n;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= N) return;
+    const int i = order[k];
+    if (!valid[i]) return;
+    int x0 = (int)floorf((mx[i] - rad[i]) / 16.f), x1 = (int)floorf((mx[i] + rad[i]) / 16.f);
+    int y0 = (int)floorf((my[i] - rad[i]) / 16.f), y1 = (int)floorf((my[i] + rad[i]) / 16.f);
+    if (x1 < 0 || y1 < 0 || x0 >= tx_n || y0 >= ty_n) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > tx_n - 1) x1 = tx_n - 1;
+    if (y1 > ty_n - 1) y1 = ty_n - 1;
+    const size_t bb = (size_t)(k >> inv_bnd) * (size_t)nt;
+    for (int ty = y0; ty <= y1; ty++) {
+        const size_t row = bb + (size_t)ty * tx_n;
+        for (int tx = x0; tx <= x1; tx++) atomicAdd(&cnt[row + tx], 1);
+    }
+}
+
+// per-tile exclusive scan over the bands; also writes the tile total into tcnt[tile]
+__global__ void k_bscan(int ntiles, int nbands, int* __restrict__ cnt, int* __restrict__ boff,
+                        int* __restrict__ tcnt) {
+    const int t = blockIdx.x;
+    if (t >= ntiles) return;
+    __shared__ int buf[256];
+    __shared__ int car;
+    if (threadIdx.x == 0) car = 0;
+    __syncthreads();
+    for (int b0 = 0; b0 < nbands; b0 += 256) {
+        const int j = b0 + (int)threadIdx.x;
+        const int v = (j < nbands) ? cnt[(size_t)j * ntiles + t] : 0;
+        buf[threadIdx.x] = v;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {  // Hillis-Steele inclusive scan of 256
+            const int x = ((int)threadIdx.x >= off) ? buf[threadIdx.x - off] : 0;
+            __syncthreads();
+            buf[threadIdx.x] += x;
+            __syncthreads();
+        }
+        if (j < nbands) boff[(size_t)j * ntiles + t] = buf[threadIdx.x] - v + car;
+        __syncthreads();
+        if (threadIdx.x == 255) car += buf[255];  // 256 is a power of two, so it is safe to use all lanes
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) tcnt[t] = car;
+}
+
+// add the per-tile global base (exclusive prefix over tiles) to every band offset
+__global__ void k_badd(int ntiles, int nbands, const int* __restrict__ toff, int* __restrict__ boff) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = idx % ntiles, b = idx / ntiles;
+    if (b >= nbands) return;
+    boff[(size_t)b * ntiles + t] += toff[t];
+}
+
+__global__ void k_bfill(int N, int tx_n, int ty_n, const float* mx, const float* my, const float* rad,
+                        const int* valid, const int* order, int inv_bnd, int nbands, const int* __restrict__ boff,
+                        int* __restrict__ cur, int* __restrict__ gid) {
+    const int nt = tx_n * ty_n;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= N) return;
+    const int i = order[k];
+    if (!valid[i]) return;
+    int x0 = (int)floorf((mx[i] - rad[i]) / 16.f), x1 = (int)floorf((mx[i] + rad[i]) / 16.f);
+    int y0 = (int)floorf((my[i] - rad[i]) / 16.f), y1 = (int)floorf((my[i] + rad[i]) / 16.f);
+    if (x1 < 0 || y1 < 0 || x0 >= tx_n || y0 >= ty_n) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > tx_n - 1) x1 = tx_n - 1;
+    if (y1 > ty_n - 1) y1 = ty_n - 1;
+    const size_t bb = (size_t)(k >> inv_bnd) * (size_t)nt;
+    for (int ty = y0; ty <= y1; ty++) {
+        const size_t row = bb + (size_t)ty * tx_n + (size_t)x0;
+        for (int tx = 0, n = x1 - x0; tx <= n; tx++) {   // contiguous (tile,band) slots
+            const size_t c = row + (size_t)tx;
+            gid[boff[c] + atomicAdd(&cur[c], 1)] = i;
         }
     }
 }
@@ -1308,14 +1411,39 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
     }
     const int* order = s.sval2;
     hp_mark("proj+sort");
+    static int bin_prof = -1;
+    if (bin_prof < 0) { const char* e = getenv("IGS_BIN_PROF"); bin_prof = (e && e[0] == '1') ? 1 : 0; }
+    static int bin_seen = 0;
+    const bool bin_dbg = bin_prof && bin_seen >= 100 && bin_seen < 102;
+    ++bin_seen;
+    static cudaEvent_t be0 = nullptr, be1 = nullptr;
+    bool bin_timing = false;
+    if (bin_dbg && !be0) { cudaEventCreate(&be0); cudaEventCreate(&be1); }
+    auto bin_t0 = [&]() {
+        if (!bin_dbg) return;
+        bin_timing = true;
+        cudaEventRecord(be0);
+    };
+    auto bin_t1 = [&](const char* tag) {
+        if (!bin_timing) return;
+        bin_timing = false;
+        cudaEventRecord(be1);
+        cudaEventSynchronize(be1);
+        float bin_ms = 0.f;
+        cudaEventElapsedTime(&bin_ms, be0, be1);
+        std::fprintf(stderr, "[bin] %-12s %.3f ms\n", tag, bin_ms);
+    };
     g_prof.mark(kPTcount);
     // 3. tile binning (device counts -> exclusive scan -> fill -> radix by (tile, depth rank))
     const int tx_n = (W + 15) / 16, ty_n = (H + 15) / 16, ntiles = tx_n * ty_n;
     int total = 0;
     if (N > 0 && ntiles > 0) {
         cudaMemset(s.tcnt, 0, sizeof(int) * (size_t)ntiles);
+        bin_t0();
         k_tcount<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, s.tcnt);
+        bin_t1("tcount");
         g_prof.mark(kPScan);
+        bin_t0();
         cudaMemset(s.toff, 0, sizeof(int));
         size_t sb = 0;
         // NOTE: must be InclusiveSum. With ExclusiveSum into toff+1 the last slot
@@ -1326,6 +1454,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         if (!s.reserve_temp(s.scan_temp, s.scan_temp_cap, sb)) return NAN;
         cub::DeviceScan::InclusiveSum(s.scan_temp, sb, s.tcnt, s.toff + 1, ntiles);
         cudaMemcpy(&total, s.toff + ntiles, sizeof(int), cudaMemcpyDeviceToHost);
+        bin_t1("scan+memcpy");
         if (std::getenv("IGS_TILE_STATS")) {
             static int shown = 0;
             if (shown++ < 3) {
@@ -1341,13 +1470,43 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         g_prof.mark(kPFill);
         if (total > 0) {
             if (!s.reserve_pairs(total)) return NAN;
-            cudaMemset(s.tcur, 0, sizeof(int) * (size_t)ntiles);
-            k_tfill<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, s.toff, s.tcur, s.pkey,
-                                         s.pval);
-            size_t tb = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
-            if (!s.reserve_temp(s.tile_temp, s.tile_temp_cap, tb)) return NAN;
-            cub::DeviceRadixSort::SortPairs(s.tile_temp, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
+            static int band_shift = -2;
+            if (band_shift == -2) {
+                const char* e = getenv("IGS_TILE_BAND");
+                band_shift = e ? atoi(e) : 10;  // band = 2^shift depth ranks; 0 disables (old scatter+sort)
+                if (band_shift < 0) band_shift = 0;
+            }
+            if (band_shift > 0) {
+                const int nbands = (N >> band_shift) + 1;
+                if (!s.reserve_bands((int)((size_t)ntiles * nbands))) return NAN;
+                bin_t0();
+                cudaMemset(s.bcnt, 0, sizeof(int) * (size_t)ntiles * nbands);
+                k_bcount<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, band_shift, nbands,
+                                              s.bcnt);
+                bin_t1("memset+bcount");
+                bin_t0();
+                k_bscan<<<ntiles, 256>>>(ntiles, nbands, s.bcnt, s.bcnt, s.tcnt);
+                bin_t1("bscan");
+                // toff/total from the tcount+scan above stay valid: the band totals are the same sums,
+                // so no second scan and no host round-trip (the per-view D2H sync is not free).
+                const size_t nbo = (size_t)ntiles * (size_t)nbands;
+                bin_t0();
+                k_badd<<<(int)((nbo + 255) / 256), 256>>>(ntiles, nbands, s.toff, s.bcnt);
+                cudaMemset(s.bcur, 0, sizeof(int) * nbo);
+                bin_t1("badd+memset");
+                bin_t0();
+                k_bfill<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, band_shift, nbands,
+                                             s.bcnt, s.bcur, s.pval2);
+                bin_t1("bfill");
+            } else {
+                cudaMemset(s.tcur, 0, sizeof(int) * (size_t)ntiles);
+                k_tfill<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, s.toff, s.tcur,
+                                             s.pkey, s.pval);
+                size_t tb = 0;
+                cub::DeviceRadixSort::SortPairs(nullptr, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
+                if (!s.reserve_temp(s.tile_temp, s.tile_temp_cap, tb)) return NAN;
+                cub::DeviceRadixSort::SortPairs(s.tile_temp, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
+            }
         }
     }
     hp_mark("tilebin");
@@ -1453,9 +1612,30 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
                                           s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
                                           s.hit);
         else if (igs_fwd_aux())
-            igs_tile_backward_chunk_launch_aux(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad,
-                                               s.op, s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic,
-                                               s.dm2dabs, s.hit, s.tbndf, s.stpf, s.hff);
+            if (getenv("IGS_STP_DUMP")) {
+                static int n_dump = 0;
+                if (n_dump++ < 1) {
+                    const int n_toff = (int)((size_t)((W + 15) / 16) * ((H + 15) / 16) + 1);
+                    std::vector<int> hst((size_t)np), hoff((size_t)n_toff);
+                    cudaMemcpy(hst.data(), s.stpf, sizeof(int) * (size_t)np, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hoff.data(), s.toff, sizeof(int) * (size_t)n_toff, cudaMemcpyDeviceToHost);
+                    FILE* f = fopen("/root/stpf_dump.bin", "wb");
+                    if (f) {
+                        int hdr[6] = {np, W, H, n_toff, IGS_AUX_CAP, 0};
+                        fwrite(hdr, sizeof(int), 6, f);
+                        fwrite(hst.data(), sizeof(int), (size_t)np, f);
+                        fwrite(hoff.data(), sizeof(int), (size_t)n_toff, f);
+                        fclose(f);
+                        std::printf("[dump] stpf %d px, %d tiles -> /root/stpf_dump.bin\n", np, n_toff - 1);
+                    }
+                }
+                igs_tile_backward_chunk_launch_aux(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad,
+                                                   s.op, s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic,
+                                                   s.dm2dabs, s.hit, s.tbndf, s.stpf, s.hff);
+            } else
+                igs_tile_backward_chunk_launch_aux(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad,
+                                                   s.op, s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic,
+                                                   s.dm2dabs, s.hit, s.tbndf, s.stpf, s.hff);
         else
             igs_tile_backward_chunk_launch(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op,
                                            s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
