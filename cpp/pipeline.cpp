@@ -634,8 +634,8 @@ struct Solver {
       }
       if (!half_gemm_nt_batched(A.p, B.p, S.p, n, k, k, 128))
         throw std::runtime_error("batched half GEMM failed");
-      fs_match((const uint16_t *)S.p, k, n, p0, pairs_d.p, ck_d.p, best.p, col.p, m_d.p + (size_t)p0 * Mmax,
-               nm_d.p + p0, Mmax, 0.8f, 0.7f);
+      // fs_match indexes match/nm by the absolute pair index (p0 + p) internally, so pass the base pointers.
+      fs_match((const uint16_t *)S.p, k, n, p0, pairs_d.p, ck_d.p, best.p, col.p, m_d.p, nm_d.p, Mmax, 0.8f, 0.7f);
     }
     gpu_sync();
     nm.resize(P);
