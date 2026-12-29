@@ -68,13 +68,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA Toolkit 12.6.3
-        uses: Jimver/cuda-toolkit@v0.2.36
-        id: cuda
-        with:
-          cuda: '12.6.3'
-          method: 'network'
-          sub-packages: '["nvcc", "cudart", "cudart_dev", "cublas", "cublas_dev", "cusolver", "cusolver_dev", "visual_studio_integration"]'
+      - name: Install CUDA Toolkit 12.6.3 (NVIDIA network installer, silent)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/12.6.3/network_installers/cuda_12.6.3_windows_network.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'cuda_12.6.3_windows_network.exe'
+          curl.exe -L --retry 4 --retry-delay 5 -o $exe $url
+          if ($LASTEXITCODE -ne 0) { throw "CUDA installer download failed" }
+          $pkgs = @('-s', 'nvcc_12.6', 'cudart_12.6', 'cudart_dev_12.6', 'cublas_12.6', 'cublas_dev_12.6', 'cusolver_12.6', 'cusolver_dev_12.6', 'visual_studio_integration_12.6')
+          $p = Start-Process -FilePath $exe -ArgumentList $pkgs -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Write-Host "CUDA installer exit code: $($p.ExitCode)"
+            Get-ChildItem $env:TEMP -Filter 'cuda_installer*' -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host "--- $($_.FullName) ---"
+              Get-Content $_.FullName -Tail 80 -ErrorAction SilentlyContinue
+            }
+            throw "CUDA installer failed"
+          }
+          $cudaPath = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6'
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc not found after CUDA install" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$cudaPath\bin\nvcc.exe" --version
 
       - name: Setup MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
