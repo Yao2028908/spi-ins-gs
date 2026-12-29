@@ -1,0 +1,103 @@
+name: build-cpp-sfm
+
+# Builds the native C++ SfM executable on Linux (CUDA devel container) and on Windows (MSVC + CUDA 12.6).
+# Hosted runners have no GPU: both jobs only compile and run `--help`.
+on:
+  push:
+    paths:
+      - "cpp/**"
+      - "csrc/**"
+      - "build.sh"
+      - "build.ps1"
+      - "setup/**"
+      - ".github/workflows/build.yml"
+  pull_request:
+    paths:
+      - "cpp/**"
+      - "csrc/**"
+      - "build.sh"
+      - "build.ps1"
+      - "setup/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUDA_ARCH: sm_89
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools and TurboJPEG headers
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates libturbojpeg0-dev
+          nvcc --version
+
+      - uses: actions/checkout@v4
+
+      - name: Build CUDA kernels and C++ SfM core
+        run: |
+          chmod +x build.sh
+          bash build.sh
+          ls -lh flashsfm/libflashsfm.so flashsfm_sfm
+
+      - name: Smoke test
+        run: |
+          ./flashsfm_sfm --help
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashsfm_sfm-ubuntu22.04-cuda12.6
+          path: |
+            flashsfm_sfm
+            flashsfm/libflashsfm.so
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.6.3
+        uses: Jimver/cuda-toolkit@v0.2.16
+        id: cuda
+        with:
+          cuda: '12.6.3'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cudart_dev", "cublas", "cublas_dev", "cusolver", "cusolver_dev", "visual_studio_integration"]'
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install libjpeg-turbo (vcpkg, static x64)
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe' } else { 'C:\vcpkg\vcpkg.exe' }
+          & $vcpkg install libjpeg-turbo:x64-windows-static --disable-metrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native Windows executable
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Arch sm_89
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build_win\flashsfm_sfm.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem build_win | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashsfm_sfm-windows-x64-cuda12.6
+          path: build_win/
+          if-no-files-found: error
