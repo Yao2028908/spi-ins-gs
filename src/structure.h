@@ -30,7 +30,20 @@ bool compute_structure_tensor(const float* img, int H, int W, StructureTensorMap
 
 #ifdef IGS_WITH_CUDA
 // CUDA port of compute_structure_tensor (same math; buffers allocated per call, returns host result).
-bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTensorMap& out, std::string* err = nullptr);
+// `stream` is a cudaStream_t passed as void* so this header stays free of CUDA headers (it is included
+// by plain C++ translation units too).
+bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTensorMap& out, std::string* err = nullptr,
+                                   void* stream = nullptr);
+
+// k=3 mean squared nearest-neighbour distance, all on the device (upstream init uses this for the
+// gaussian scale). Returns false on CUDA failure so the caller can fall back to the CPU grid search.
+bool knn3_mean_dist2_cuda(const float* pos, int n, float* out);
+
+// Runs one camera per CPU worker on its own non-blocking stream (structure_cuda.cu). Cameras are
+// independent and the per-camera arena makes the alloc path cheap, so the kernels overlap.
+bool compute_structure_tensors_multi_cuda(const std::vector<const float*>& imgs, const std::vector<int>& heights,
+                                          const std::vector<int>& widths, std::vector<StructureTensorMap*>& outs,
+                                          std::string* err = nullptr);
 #endif
 
 // upstream sampleFrequency(): bilinear (zero padded outside) + 1e-5.

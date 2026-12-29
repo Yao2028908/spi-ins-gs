@@ -360,6 +360,7 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
     adam.init(g, o);
     UpstreamDensifyStats stats;
     stats.resize(g.n);
+    double t_ev_dl = 0, t_ev_apply = 0, t_ev_up = 0, t_ev_all = 0;
 
     // device-resident fast path: the whole per-view hot loop (proj/sort/tiles/forward/loss/
     // backward/chain/adam/stats) runs on the GPU; host state syncs at freq/log/event points.
@@ -406,24 +407,39 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
 #else
         const bool st_on_gpu = false;
 #endif
-        for (int i = 0; i < ncam; i++) {
-            std::string err;
+        // GPUs: cameras are independent, so give each one its own non-blocking stream and let the CPU
+        // workers overlap them (the per-camera arena in structure_cuda.cu keeps the alloc path quiet).
+        // CPU path stays serial: its blur kernels already use the shared thread pool internally.
+        // GPUs: cameras are independent, run them concurrently on per-worker streams.
+        // CPU: the blur kernels already use the shared thread pool internally, so stay serial here.
+        std::string st_err;
+        if (st_on_gpu) {
 #ifdef IGS_WITH_CUDA
-            const bool st_i_ok = st_on_gpu
-                                     ? compute_structure_tensor_cuda(images[(size_t)i].data(), cams[i].height, cams[i].width,
-                                                                     st_maps[(size_t)i], &err)
-                                     : compute_structure_tensor(images[(size_t)i].data(), cams[i].height, cams[i].width,
-                                                                st_maps[(size_t)i], &err);
+            std::vector<const float*> simg((size_t)ncam);
+            std::vector<int> sh((size_t)ncam), sw((size_t)ncam);
+            std::vector<StructureTensorMap*> sout((size_t)ncam);
+            for (int i = 0; i < ncam; i++) {
+                simg[(size_t)i] = images[(size_t)i].data();
+                sh[(size_t)i] = cams[i].height;
+                sw[(size_t)i] = cams[i].width;
+                sout[(size_t)i] = &st_maps[(size_t)i];
+            }
+            if (!compute_structure_tensors_multi_cuda(simg, sh, sw, sout, &st_err)) st_ok = false;
 #else
-            const bool st_i_ok = compute_structure_tensor(images[(size_t)i].data(), cams[i].height, cams[i].width,
-                                                          st_maps[(size_t)i], &err);
+            st_ok = false;
 #endif
-            if (!st_i_ok) {
-                st_ok = false;
-                if (cfg.verbose) std::printf("[upstream] structure tensor disabled: %s\n", err.c_str());
-                break;
+        } else {
+            for (int i = 0; i < ncam; i++) {
+                std::string err;
+                if (!compute_structure_tensor(images[(size_t)i].data(), cams[i].height, cams[i].width, st_maps[(size_t)i],
+                                              &err)) {
+                    st_ok = false;
+                    st_err = err;
+                    break;
+                }
             }
         }
+        if (!st_ok && cfg.verbose) std::printf("[upstream] structure tensor disabled: %s\n", st_err.c_str());
         if (cfg.verbose && st_ok)
             std::printf("[upstream] structure tensors: %.3fs for %d cams (%s)\n", now_seconds() - st0, ncam,
                         st_on_gpu ? "cuda" : "cpu threads");
@@ -432,6 +448,11 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
 
     std::vector<double> losses;
     losses.reserve((size_t)N);
+    // async loss pipeline: batch i's loss sums are queued at the end of batch i and collected at the
+    // start of batch i+1, so the host never joins the queue it just filled.
+    bool pend_have = false;
+    int pend_ring = 0, pend_k = 0, pend_W = 0, pend_H = 0;
+    double pend_lsum[12] = {0};
     Grads total;
     Grads view;
 
@@ -456,8 +477,29 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
             total.resize(g);
             total.zero(g);
         }
-        double loss_sum = 0.0;
         bool ok = true;
+        double loss_sum = 0.0;
+        double loss_prev = NAN;
+#ifdef IGS_WITH_CUDA
+        if (pend_have && gsess) {
+            pend_have = false;
+            if (!gsess->flush_losses_wait(pend_ring, pend_k, pend_lsum)) {
+                ok = false;
+            } else {
+                double sp = 0.0;
+                for (int bi2 = 0; bi2 < pend_k; bi2++) {
+                    const double vl = upstream_loss_cuda_finish(&pend_lsum[(size_t)bi2 * 3], pend_W, pend_H,
+                                                                o.lambda_dssim, o.lambda_l2);
+                    if (!std::isfinite(vl)) { ok = false; break; }
+                    sp += vl;
+                }
+                if (ok) {
+                    loss_prev = sp / (double)pend_k;
+                    losses.push_back(loss_prev);
+                }
+            }
+        }
+#endif
         // v0.5: per-view pre-Adam state for the frequency statistics pass (run after the Adam step)
         std::vector<FreqViewRef> freq_views;
         const bool collect_freq = st_ok && it <= last_structure_iter && (it % o.freq_stats_interval == 0) &&
@@ -473,7 +515,7 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
                 gsess->view_step(g, cam, gt.data(), pl.sh_degree[it], o.lambda_dssim, o.lambda_l2, 1.f / (float)k,
                                  it <= stats_until && (int)stats.accum.size() == g.n,
                                  pixel_gradient_scale(cam.width * cam.height),
-                                 collect_freq ? &fv.vd : nullptr, bi);
+                                 collect_freq ? &fv.vd : nullptr, (it & 1) * 4 + bi);
                 if (collect_freq) {
                     fv.ci = ci;
                     const uint64_t seed_base = (uint64_t)(cfg.seed ? cfg.seed : 12345u);
@@ -526,18 +568,16 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
         }
 #ifdef IGS_WITH_CUDA
         if (ok && gsess) {
-            // single join for the whole batch: pull the k loss-sum slots once, reduce on the host
-            std::vector<double> lsum((size_t)k * 3, 0.0);
-            if (!gsess->flush_losses(k, lsum.data())) {
+            // queue this batch's k loss slots; they are read at the start of the next batch
+            if (!gsess->flush_losses_async(it & 1, k)) {
                 ok = false;
             } else {
+                pend_have = true;
+                pend_ring = it & 1;
+                pend_k = k;
                 const Camera& lc2 = lvl_cams[lv][batch[(size_t)k - 1]];
-                for (int bi2 = 0; bi2 < k; bi2++) {
-                    const double vl = upstream_loss_cuda_finish(&lsum[(size_t)bi2 * 3], lc2.width, lc2.height,
-                                                                o.lambda_dssim, o.lambda_l2);
-                    if (!std::isfinite(vl)) { ok = false; break; }
-                    loss_sum += vl;
-                }
+                pend_W = lc2.width;
+                pend_H = lc2.height;
             }
         }
 #endif
@@ -545,8 +585,7 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
             if (cfg.verbose) std::printf("[upstream] iter %d: non-finite loss, stopping\n", it);
             break;
         }
-        const double loss = loss_sum / (double)k;
-        losses.push_back(loss);
+        const double loss = std::isfinite(loss_prev) ? loss_prev : 0.0;
 
         // ---- per-element Adam step with the plan's lr ----
 #ifdef IGS_WITH_CUDA
@@ -629,14 +668,50 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
         // ---- density event ----
         if (pl.any_event(it)) {
             const auto& ev = pl.event[it];
+            const double t_ev0 = now_seconds();
+            double t_dl = 0.0, t_ap = 0.0;
+            UpstreamEventResult er;
+            bool event_done = false;
+            // v0.7: IGS_EVENT_GPU (default on) runs the whole density event against the device-resident
+            // arrays: select / optimizer prune / append / survivor compaction never leave VRAM. Set it to 0
+            // to use the old download -> host upstream_apply_event -> upload path.
+            static const bool gpu_events = []() {
+                const char* e = std::getenv("IGS_EVENT_GPU");
+                return !(e && e[0] == '0');
+            }();
 #ifdef IGS_WITH_CUDA
-            if (gsess) {
-                gsess->download(g, adam, stats);  // events run on the host
-                // v0.6.2: the frequency accumulators live on the device; pull them once per event
-                if (gsess->freq_device_mode() && !gsess->freq_to_host(freq)) ok = false;
+            if (gsess && gpu_events) {
+                const char* gerr = "";
+                const double t_g0 = now_seconds();
+                event_done = gsess->event_apply(o, pl, it, g, adam, stats, freq, &er, &gerr);
+                t_ap = now_seconds() - t_g0;
+                if (!event_done) {
+                    std::fprintf(stderr, "[event] device event failed (%s): aborting the run\n", gerr);
+                    ok = false;
+                }
             }
 #endif
-            const UpstreamEventResult er = upstream_apply_event(g, it, pl, o, adam, &stats, &freq);
+            if (!event_done && ok) {
+                const double t_d0 = now_seconds();
+#ifdef IGS_WITH_CUDA
+                if (gsess) {
+                    gsess->download(g, adam, stats);  // events run on the host
+                    // v0.6.2: the frequency accumulators live on the device; pull them once per event
+                    if (gsess->freq_device_mode() && !gsess->freq_to_host(freq)) ok = false;
+                }
+#endif
+                t_dl = now_seconds() - t_d0;
+                if (std::getenv("IGS_EVENT_GPU_DEBUG")) {
+                    std::fprintf(stderr, "[evdbg] host n=%d:", g.n);
+                    for (int q = 0; q < 8 && q < g.n; q++)
+                        std::fprintf(stderr, " (%g,%g,%d)", stats.accum[(size_t)q], stats.accum_abs[(size_t)q],
+                                     stats.denom[(size_t)q]);
+                    std::fprintf(stderr, "\n");
+                }
+                const double t_a = now_seconds();
+                er = upstream_apply_event(g, it, pl, o, adam, &stats, &freq);
+                t_ap = now_seconds() - t_a;
+            }
             if (ev.structure) {
                 res.densify_events++;
                 res.up_structure_events++;
@@ -653,9 +728,19 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
             if (er.split_parents > 0) res.total_split += er.split_parents;
             if ((int)stats.accum.size() != g.n) stats.resize(g.n);
             if ((int)freq.size() != g.n) freq.resize(g.n);
+            const double t_ev3 = now_seconds();
 #ifdef IGS_WITH_CUDA
-            if (gsess) gsess->upload(g, adam, stats);  // re-upload after densify / prune / reorder
+            // a device event already left the device holding exactly what the host now holds, so the
+            // re-upload is skipped there
+            if (gsess && !event_done) gsess->upload(g, adam, stats);
 #endif
+            {
+                const double t_ev4 = now_seconds();
+                t_ev_dl += t_dl;
+                t_ev_apply += t_ap;
+                t_ev_up += t_ev4 - t_ev3;
+                t_ev_all += t_ev4 - t_ev0;
+            }
             if (cfg.verbose) {
                 std::printf("[%s|upstream] iter %4d event %s%s%s%s: n %d -> %d  (split %d, pruned %d, capped %d)\n",
                             be.name, it, ev.structure ? "S" : "", ev.long_axis ? "L" : "", ev.reset ? "R" : "",
@@ -671,6 +756,21 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
             }
         }
     }
+#ifdef IGS_WITH_CUDA
+    if (pend_have && gsess && gsess->flush_losses_wait(pend_ring, pend_k, pend_lsum)) {
+        double sp = 0.0;
+        for (int bi2 = 0; bi2 < pend_k; bi2++) {
+            const double vl = upstream_loss_cuda_finish(&pend_lsum[(size_t)bi2 * 3], pend_W, pend_H, o.lambda_dssim,
+                                                        o.lambda_l2);
+            if (std::isfinite(vl)) sp += vl;
+        }
+        losses.push_back(sp / (double)pend_k);
+    }
+    pend_have = false;
+#endif
+    if (t_ev_all > 0.0)
+        std::printf("[time] events=%.2fs (download=%.2f apply=%.2f upload=%.2f)\n", t_ev_all, t_ev_dl, t_ev_apply,
+                    t_ev_up);
 #ifdef IGS_WITH_CUDA
     if (gsess) {
         gsess->download_params(g);

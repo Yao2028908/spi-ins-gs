@@ -134,11 +134,12 @@ bin/structure_gpu_check: tests/structure_gpu_check.cu src/structure.cpp src/stru
 check: sh_check gradcheck_loss gradcheck_loss_up upstream_check structure_check gradcheck smoke densify threads kernel_sim tile_check tile_kernel_sim ply_check
 
 # ---- CUDA build: raster_cuda.cu via nvcc, everything else with -DIGS_WITH_CUDA ----
-bin/igs-native-cuda: $(CORE_SRC) src/main.cpp $(HDRS) src/raster_cuda.cu src/structure_cuda.cu src/train_cuda.cu src/loss_cuda.cu src/freq_cuda.cu | bin
+bin/igs-native-cuda: $(CORE_SRC) src/main.cpp $(HDRS) src/raster_cuda.cu src/structure_cuda.cu src/train_cuda.cu src/loss_cuda.cu src/freq_cuda.cu src/event_cuda.cu | bin
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/raster_cuda.cu -o bin/raster_cuda.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/loss_cuda.cu -o bin/loss_cuda_kernel.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/structure_cuda.cu -o bin/structure_cuda_kernel.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/freq_cuda.cu -o bin/freq_cuda_kernel.o
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/event_cuda.cu -o bin/event_cuda_kernel.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/train_cuda.cu -o bin/train_cuda.o
 	@for f in $(CORE_SRC) src/main.cpp; do \
 		$(CXX) $(CXXFLAGS) -pthread -DIGS_WITH_CUDA -ffunction-sections -fdata-sections \
@@ -146,7 +147,7 @@ bin/igs-native-cuda: $(CORE_SRC) src/main.cpp $(HDRS) src/raster_cuda.cu src/str
 	done
 	$(NVCC) -O2 $(CUDA_GENCODE) -cudart shared -Xcompiler -pthread -Xlinker --gc-sections -o $@ \
 		bin/raster_cuda.o bin/structure_cuda_kernel.o bin/train_cuda.o bin/loss_cuda_kernel.o \
-		bin/freq_cuda_kernel.o $(CUDA_OBJ) $(CUDA_LDFLAGS)
+		bin/freq_cuda_kernel.o bin/event_cuda_kernel.o $(CUDA_OBJ) $(CUDA_LDFLAGS)
 
 # ---- per-operator CUDA benchmark (tools/bench_ops.cpp) ----
 bin/bwd_ab: tools/bwd_ab.cu $(HDRS) | bin

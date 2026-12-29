@@ -1,7 +1,9 @@
 // upstream.cpp — InstantGS (e2a14b9) schedule / init / densify alignment (see upstream.h)
 #include "upstream.h"
+#include "structure.h"  // parallel_for_strided
 
 #include <algorithm>
+#include <chrono>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -374,6 +376,10 @@ void knn3_mean_dist2_bruteforce(const float* pos, int n, float* dist2_out) {
 // O(n) expected instead of O(n^2): on a 140k-point scene this turns ~126 s of single-threaded
 // init into a few milliseconds.
 void knn3_mean_dist2(const float* pos, int n, float* dist2_out) {
+#ifdef IGS_WITH_CUDA
+    // GPU path first: exact 3-NN, no CPU involvement (the hashed grid below is the fallback).
+    if (n > 1024 && knn3_mean_dist2_cuda(pos, n, dist2_out)) return;
+#endif
     if (n <= 1024) { knn3_mean_dist2_bruteforce(pos, n, dist2_out); return; }
     float lo[3] = {pos[0], pos[1], pos[2]}, hi[3] = {pos[0], pos[1], pos[2]};
     for (int i = 1; i < n; i++)
@@ -416,7 +422,9 @@ void knn3_mean_dist2(const float* pos, int n, float* dist2_out) {
         head[ci] = i;
     }
     const double cmin = std::fmin(cs[0], std::fmin(cs[1], cs[2]));
-    for (int i = 0; i < n; i++) {
+    // every point searches the (read-only) hash grid on its own -> trivially parallel; the serial
+    // version cost ~1.9 s for 52k COLMAP points on the 4090 box
+    parallel_for_strided(n, [&](int i) {
         const float xi = pos[i * 3 + 0], yi = pos[i * 3 + 1], zi = pos[i * 3 + 2];
         int c[3];
         for (int k = 0; k < 3; k++) {
@@ -457,7 +465,7 @@ void knn3_mean_dist2(const float* pos, int n, float* dist2_out) {
         const float sum = (n >= 4) ? (b0 + b1 + b2) : (n >= 2 ? (b0 + (n >= 3 ? b1 : 0.f)) : 0.f);
         const int cnt = n >= 4 ? 3 : (n >= 2 ? (n >= 3 ? 2 : 1) : 1);
         dist2_out[i] = sum / (float)cnt;
-    }
+    });
 }
 
 void init_upstream_from_points(const float* pos, const float* rgb, int n, const UpstreamOpts& o, Gaussians& g) {
@@ -701,71 +709,128 @@ void upstream_compact_all(Gaussians& g, const std::vector<int>& keep, UpstreamAd
                           UpstreamFreqStats* freq, bool force_permute) {
     const int m = (int)keep.size();
     if (m == g.n && !force_permute) return;
+    static int cprof = -1;
+    if (cprof < 0) { const char* e = std::getenv("IGS_EVENTPROF"); cprof = (e && e[0] == '1') ? 1 : 0; }
+    double cp_t = 0.0, cp_p = 0.0, cp_a = 0.0, cp_s = 0.0, cp_f = 0.0;
+    auto cp_now = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    if (cprof) cp_t = cp_now();
     const int rest = g.rest_count();
+    // The gather itself is cheap; the cost was allocating ~350 MB of fresh pages on every event, so
+    // first-touch dominated (~180 ms per event, ~1.5 s per run). Buffers now come from a persistent
+    // pool and ping-pong into the live vectors via swap, so nothing is reallocated after the first
+    // event. The pool is indexed (never a reference across take()) because growing the outer vector
+    // would invalidate it.
+    static std::vector<std::vector<float>> pool_f;
+    static std::vector<std::vector<int>> pool_i;
+    static std::vector<std::vector<unsigned char>> pool_b;
+    if (pool_f.size() < 24) pool_f.resize(24);
+    if (pool_i.size() < 12) pool_i.resize(12);
+    if (pool_b.size() < 6) pool_b.resize(6);
+    int fi = 0, ii = 0, bi = 0;
+    auto take_f = [&](size_t n) {
+        const int k = fi++;
+        if (pool_f[(size_t)k].size() < n) pool_f[(size_t)k].resize(n);
+        return k;
+    };
+    auto take_i = [&](size_t n) {
+        const int k = ii++;
+        if (pool_i[(size_t)k].size() < n) pool_i[(size_t)k].resize(n);
+        return k;
+    };
+    auto take_b = [&](size_t n) {
+        const int k = bi++;
+        if (pool_b[(size_t)k].size() < n) pool_b[(size_t)k].resize(n);
+        return k;
+    };
     auto pack = [&](std::vector<float>& v, int stride) {
-        std::vector<float> o((size_t)m * stride);
-        for (int i = 0; i < m; i++)
+        const int k = take_f((size_t)m * stride);
+        std::vector<float>& o = pool_f[(size_t)k];
+        parallel_for_strided(m, [&](int i) {
             std::memcpy(&o[(size_t)i * stride], &v[(size_t)keep[i] * stride], sizeof(float) * stride);
-        v.swap(o);
+        });
+        v.swap(o);                                   // v owns the pool row; old v becomes the pool row
+        if (o.size() != (size_t)m * stride) o.resize((size_t)m * stride);
     };
     pack(g.mean, 3); pack(g.log_scale, 3); pack(g.quat, 4); pack(g.f_dc, 3);
     if (rest > 0) pack(g.f_rest, rest);
     {
-        std::vector<float> o(m);
-        for (int i = 0; i < m; i++) o[i] = g.opacity_logit[keep[i]];
+        const int ko = take_f((size_t)m);
+        std::vector<float>& o = pool_f[(size_t)ko];
+        parallel_for_strided(m, [&](int i) { o[(size_t)i] = g.opacity_logit[(size_t)keep[(size_t)i]]; });
         g.opacity_logit.swap(o);
+        if (o.size() != (size_t)m) o.resize((size_t)m);
     }
     g.n = m;
+    if (cprof) { const double t = cp_now(); cp_p = t - cp_t; cp_t = t; }
     // Adam slots: densify each
     for (int s = 0; s < 6; s++) {
         const int stride = s == 0 ? 3 : s == 1 ? 3 : s == 2 ? 4 : s == 3 ? 1 : s == 4 ? 3 : rest;
         if (stride == 0) continue;
         AdamVec& a = adam.slot[s];
-        std::vector<float> om((size_t)m * stride), ov((size_t)m * stride);
-        std::vector<int> ot((size_t)m * stride);
-        for (int i = 0; i < m; i++)
+        const int km = take_f((size_t)m * stride), kv = take_f((size_t)m * stride);
+        const int kt = take_i((size_t)m * stride);
+        std::vector<float>& om = pool_f[(size_t)km];
+        std::vector<float>& ov = pool_f[(size_t)kv];
+        std::vector<int>& ot = pool_i[(size_t)kt];
+        parallel_for_strided(m, [&](int i) {
+            const size_t src = (size_t)keep[(size_t)i] * stride, dst = (size_t)i * stride;
             for (int k = 0; k < stride; k++) {
-                const size_t src = (size_t)keep[i] * stride + k, dst = (size_t)i * stride + k;
-                om[dst] = a.m[src]; ov[dst] = a.v[src]; ot[dst] = a.t[src];
+                om[dst + k] = a.m[src + k];
+                ov[dst + k] = a.v[src + k];
+                ot[dst + k] = a.t[src + k];
             }
+        });
         a.m.swap(om); a.v.swap(ov); a.t.swap(ot);
+        if (om.size() != (size_t)m * stride) om.resize((size_t)m * stride);
+        if (ov.size() != (size_t)m * stride) ov.resize((size_t)m * stride);
+        if (ot.size() != (size_t)m * stride) ot.resize((size_t)m * stride);
     }
+    if (cprof) { const double t = cp_now(); cp_a = t - cp_t; cp_t = t; }
     if (stats && (int)stats->accum.size() > 0) {
         const int sn = (int)stats->accum.size();
         std::vector<float> oa(m, 0.f), oaa(m, 0.f);
         std::vector<int> od(m, 0);
         std::vector<unsigned char> oe(m, 0);
-        for (int i = 0; i < m; i++) {
-            if (keep[i] < sn) {
-                oa[i] = stats->accum[keep[i]];
-                oaa[i] = stats->accum_abs[keep[i]];
-                od[i] = stats->denom[keep[i]];
-                if ((int)stats->ever_visible.size() == sn) oe[i] = stats->ever_visible[keep[i]];
+        const bool have_ev = (int)stats->ever_visible.size() == sn;
+        parallel_for_strided(m, [&](int i) {
+            const int src = keep[(size_t)i];
+            if (src < sn) {
+                oa[(size_t)i] = stats->accum[(size_t)src];
+                oaa[(size_t)i] = stats->accum_abs[(size_t)src];
+                od[(size_t)i] = stats->denom[(size_t)src];
+                if (have_ev) oe[(size_t)i] = stats->ever_visible[(size_t)src];
             }
-        }
+        });
         stats->accum.swap(oa); stats->accum_abs.swap(oaa); stats->denom.swap(od); stats->ever_visible.swap(oe);
     }
+    if (cprof) { const double t = cp_now(); cp_s = t - cp_t; cp_t = t; }
     if (freq && freq->size() > 0) {
         const int fn = freq->size();
         UpstreamFreqStats nf;
         nf.resize(m);  // zeroed, size m
         {
-            for (int i = 0; i < m; i++) {
-                const int src = keep[i];
-                if (src >= fn) continue;  // new gaussians keep zero stats
-                nf.view_count[i] = freq->view_count[src];
-                nf.eta_high[i] = freq->eta_high[src];
-                nf.eta_low[i] = freq->eta_low[src];
+            parallel_for_strided(m, [&](int i) {
+                const int src = keep[(size_t)i];
+                if (src >= fn) return;  // new gaussians keep zero stats
+                nf.view_count[(size_t)i] = freq->view_count[(size_t)src];
+                nf.eta_high[(size_t)i] = freq->eta_high[(size_t)src];
+                nf.eta_low[(size_t)i] = freq->eta_low[(size_t)src];
                 for (int c = 0; c < 3; c++) nf.split_k[(size_t)i * 3 + c] = freq->split_k[(size_t)src * 3 + c];
-                const size_t dst_b = (size_t)i * UpstreamFreqStats::kProbeCells, src_b = (size_t)src * UpstreamFreqStats::kProbeCells;
+                const size_t dst_b = (size_t)i * UpstreamFreqStats::kProbeCells;
+                const size_t src_b = (size_t)src * UpstreamFreqStats::kProbeCells;
                 for (int c = 0; c < UpstreamFreqStats::kProbeCells; c++) {
                     nf.probe_seen[dst_b + c] = freq->probe_seen[src_b + c];
                     nf.probe_high[dst_b + c] = freq->probe_high[src_b + c];
                     nf.probe_lossgrad[dst_b + c] = freq->probe_lossgrad[src_b + c];
                 }
-            }
+            });
         }
         *freq = std::move(nf);
+    }
+    if (cprof) {
+        cp_f = cp_now() - cp_t;
+        std::fprintf(stderr, "[cmprof] m=%d params=%.1f adam=%.1f stats=%.1f freq=%.1f ms\n", m, cp_p * 1e3,
+                     cp_a * 1e3, cp_s * 1e3, cp_f * 1e3);
     }
 }
 

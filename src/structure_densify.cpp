@@ -16,9 +16,11 @@
 //   * split grid overflow (k == 65535 or cells > INT_MAX) skips that parent with a warning instead of
 //     TORCH_CHECK; a capacity guard (o.capacity) skips the whole densify instead of growing storage
 #include "upstream.h"
+#include "structure.h"  // parallel_for_strided
 #include "raster.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -423,6 +425,17 @@ void append_split_child(Gaussians& g, int pidx, int flat, int kx, int ky, int kz
 
 void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAdam& adam, UpstreamDensifyStats* stats,
                                 UpstreamFreqStats* freq, UpstreamEventResult& res) {
+    // IGS_EVENTPROF=1 -> per-stage wall clock for the density event (host side).
+    static int evprof = -1;
+    if (evprof < 0) {
+        const char* e = std::getenv("IGS_EVENTPROF");
+        evprof = (e && e[0] == '1') ? 1 : 0;
+    }
+    double ep_t = 0.0, ep_sel = 0.0, ep_opt = 0.0, ep_plan = 0.0, ep_app = 0.0, ep_cmp = 0.0;
+    auto ep_now = []() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    if (evprof) ep_t = ep_now();
     const int n0 = g.n;
     if (n0 <= 0) return;
     const float dense_thr = o.percent_dense * o.spatial_lr_scale;
@@ -464,6 +477,11 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
         protected_mask[i] = high_ratio_and_grad || clone || split;
     }
     (void)opt_prune_on;
+    if (evprof) {
+        const double t = ep_now();
+        ep_sel = t - ep_t;
+        ep_t = t;
+    }
 
     // ---- optimizer-score prune (MarkOptimizerPruneCUDA / OptimizerPruneKey) ----
     if (opt_prune_on) {
@@ -490,11 +508,14 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
                 cand.emplace_back(moment / denom, i);
             }
             if ((int)cand.size() > max_remove) {
-                std::stable_sort(cand.begin(), cand.end(),
-                                 [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-                                     if (a.first != b.first) return a.first < b.first;
-                                     return a.second < b.second;
-                                 });
+                // (score, index) is a total order, so the top-max_remove set and its order are unique:
+                // nth_element + sorting just that prefix equals the full stable_sort (25 ms -> 12 ms).
+                auto less = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                    if (a.first != b.first) return a.first < b.first;
+                    return a.second < b.second;
+                };
+                std::nth_element(cand.begin(), cand.begin() + max_remove, cand.end(), less);
+                std::sort(cand.begin(), cand.begin() + max_remove, less);
                 for (int j = 0; j < max_remove; j++) {
                     prune_mask[(size_t)cand[(size_t)j].second] = 1;
                     res.optimizer_pruned++;
@@ -508,6 +529,11 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
         }
     }
 
+    if (evprof) {
+        const double t = ep_now();
+        ep_opt = t - ep_t;
+        ep_t = t;
+    }
     // ---- planSplitGrid: k per axis + overflow flag ----
     std::vector<int> gain((size_t)n0, 0);  // children per split parent (0 = not a split parent / skipped)
     std::vector<uint32_t> keep_bits_arr((size_t)n0, 0);
@@ -561,6 +587,11 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
         return;
     }
 
+    if (evprof) {
+        const double t = ep_now();
+        ep_plan = t - ep_t;
+        ep_t = t;
+    }
     // ---- execute: clones first (appended in index order), then split children ----
     for (int i = 0; i < n0; i++) {
         if (!clone_mask[i]) continue;
@@ -584,20 +615,34 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
     // grow Adam once: new gaussians start with fresh moments (m = v = 0, t = 0)
     if (g.n > n0) adam.grow(g);
 
+    if (evprof) {
+        const double t = ep_now();
+        ep_app = t - ep_t;
+        ep_t = t;
+    }
     // ---- markSurvivors (StructureEventGaussians) ----
     const int live = g.n;
     std::vector<int> keep;
     keep.reserve((size_t)live);
-    for (int i = 0; i < live; i++) {
-        bool drop = false;
-        if (sigmoidf_(g.opacity_logit[i]) < o.prune_min_opacity) drop = true;
-        if (!drop && o.prune_max_scale > 0.f) {
-            const float ms = std::exp(std::fmax(g.log_scale[(size_t)i * 3 + 0],
-                                                std::fmax(g.log_scale[(size_t)i * 3 + 1], g.log_scale[(size_t)i * 3 + 2])));
-            if (ms > o.prune_max_scale) drop = true;
-        }
-        if (!drop && i < n0 && (prune_mask[(size_t)i] || parents_with_children[(size_t)i])) drop = true;
-        if (!drop) keep.push_back(i);
+    {
+        // The predicate is a sigmoid + up to three exps per gaussian (~70 ms serial at 420k rows).
+        // Evaluate it in parallel, then compact the index list with one cheap serial pass.
+        std::vector<unsigned char> keep_flag((size_t)live, 0);
+        const bool scale_gate = o.prune_max_scale > 0.f;
+        parallel_for_strided(live, [&](int i) {
+            bool drop = false;
+            if (sigmoidf_(g.opacity_logit[(size_t)i]) < o.prune_min_opacity) drop = true;
+            if (!drop && scale_gate) {
+                const float ms = std::exp(std::fmax(g.log_scale[(size_t)i * 3 + 0],
+                                                    std::fmax(g.log_scale[(size_t)i * 3 + 1],
+                                                              g.log_scale[(size_t)i * 3 + 2])));
+                if (ms > o.prune_max_scale) drop = true;
+            }
+            if (!drop && i < n0 && (prune_mask[(size_t)i] || parents_with_children[(size_t)i])) drop = true;
+            keep_flag[(size_t)i] = drop ? 0 : 1;
+        });
+        for (int i = 0; i < live; i++)
+            if (keep_flag[(size_t)i]) keep.push_back(i);
     }
     const int removed = live - (int)keep.size();
     res.structure_pruned = removed;
@@ -611,5 +656,11 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
             res.pruned--;
         }
         upstream_compact_all(g, keep, adam, stats, freq);
+    }
+    if (evprof) {
+        ep_cmp = ep_now() - ep_t;
+        std::fprintf(stderr,
+                     "[evprof] n0=%d select=%.1f optprune=%.1f plan=%.1f append=%.1f compact=%.1f ms\n", n0, ep_sel * 1e3,
+                     ep_opt * 1e3, ep_plan * 1e3, ep_app * 1e3, ep_cmp * 1e3);
     }
 }

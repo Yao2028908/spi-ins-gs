@@ -8,7 +8,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cmath>
+#include <cfloat>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -267,24 +270,68 @@ struct Trash {
     ~Trash() { for (void* q : p) cudaFree(q); }
 };
 
+// Per-thread bump arena. The structure-tensor pass used to issue ~15 cudaMalloc + 15 cudaFree per
+// camera (100 cameras => ~1500 synchronous allocs, each of which serialises the whole context, so the
+// per-camera kernels could never overlap). One arena per CPU worker makes the alloc path free and lets
+// the per-camera work actually run concurrently on its own stream.
+struct BumpArena {
+    char* base = nullptr;
+    size_t cap = 0, off = 0;
+    ~BumpArena() { release(); }
+    void release() {
+        if (base) {
+            cudaFree(base);
+            base = nullptr;
+        }
+        cap = off = 0;
+    }
+    void ensure(size_t need) {
+        if (cap < need) {
+            void* nb = nullptr;
+            if (cudaMalloc(&nb, need) != cudaSuccess) return;   // falls back to plain cudaMalloc below
+            if (base) cudaFree(base);
+            base = (char*)nb;
+            cap = need;
+        }
+        off = 0;
+    }
+    void* alloc(size_t bytes) {
+        bytes = (bytes + 255u) & ~(size_t)255u;
+        if (!base || off + bytes > cap) return nullptr;
+        void* q = base + off;
+        off += bytes;
+        return q;
+    }
+};
+
+BumpArena& st_arena() {
+    thread_local BumpArena a;
+    return a;
+}
+
 template <typename T>
 T* dalloc(Trash& t, size_t n) {
+    const size_t bytes = (n ? n : 1) * sizeof(T);
+    if (void* q = st_arena().alloc(bytes)) return (T*)q;
     void* q = nullptr;
-    if (cudaMalloc(&q, (n ? n : 1) * sizeof(T)) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&q, bytes) != cudaSuccess) return nullptr;
     t.p.push_back(q);
     return (T*)q;
 }
 
-float* copy_weights(const std::vector<float>& w, Trash& t) {
+float* copy_weights(const std::vector<float>& w, Trash& t, cudaStream_t stream) {
     float* d = dalloc<float>(t, w.size());
     if (!d) return nullptr;
-    if (cudaMemcpy(d, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+    if (cudaMemcpyAsync(d, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return nullptr;
     return d;
 }
 
 }  // namespace
 
-bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTensorMap& out, std::string* err) {
+bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTensorMap& out, std::string* err,
+                                   void* stream_v) {
+    const cudaStream_t stream = (cudaStream_t)stream_v;
     auto fail = [&](const std::string& msg) {
         if (err) *err = msg;
         return false;
@@ -294,6 +341,17 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
         return fail("structure tensor image must be at least 8x8 px, got " + std::to_string(H) + "x" + std::to_string(W));
     if ((double)H * (double)W > 2.0e9 / 3.0) return fail("structure tensor image too large");
 
+    {
+        const size_t nimg = (size_t)3 * H * W * 4;
+        const size_t eh = (size_t)(H + 2 * kBaseRadius), ew = (size_t)(W + 2 * kBaseRadius);
+        size_t need = 10 * nimg + 3 * (eh * ew + eh * (size_t)W) * 4 + 3 * (size_t)H * W * 4;
+        for (int i = 0; i < 4; i++) {
+            const int64_t sc = std::min({(int64_t)(kScales[i] * 3.0), (int64_t)(H / 4), (int64_t)(W / 4)});
+            const int ss = (int)std::max<int64_t>(1, sc);
+            need += 9 * (size_t)(H / ss) * (size_t)(W / ss) * 4;
+        }
+        st_arena().ensure(need + (size_t)(32u << 20));
+    }
     Trash trash;
     const dim3 blk2(16, 16);
     auto grid2d = [](int w, int h, int z) { return dim3((unsigned)((w + 15) / 16), (unsigned)((h + 15) / 16), (unsigned)z); };
@@ -304,17 +362,17 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
     float* d_in = dalloc<float>(trash, nimg);
     float* pimg = dalloc<float>(trash, nimg);
     if (!d_in || !pimg) return fail("structure tensor CUDA alloc failed");
-    if (!ck(cudaMemcpy(d_in, img, nimg * sizeof(float), cudaMemcpyHostToDevice), "copy input")) return fail("CUDA copy failed");
-    k_planar<<<grid1d(nimg), 256>>>(d_in, pimg, H, W);
+    if (!ck(cudaMemcpyAsync(d_in, img, nimg * sizeof(float), cudaMemcpyHostToDevice, stream), "copy input")) return fail("CUDA copy failed");
+    k_planar<<<grid1d(nimg), 256, 0, stream>>>(d_in, pimg, H, W);
 
     // ---- base level ----
     const std::vector<float> wbase = gaussian_weights(2 * kBaseRadius + 1, 1.0);
-    float* dwbase = copy_weights(wbase, trash);
+    float* dwbase = copy_weights(wbase, trash, stream);
     float* s1 = dalloc<float>(trash, nimg);
     float* smooth = dalloc<float>(trash, nimg);
     if (!dwbase || !s1 || !smooth) return fail("structure tensor CUDA alloc failed");
-    k_blur_h<<<grid2d(W, H, 3), blk2>>>(pimg, s1, 3, H, W, dwbase, kBaseRadius);
-    k_blur_v<<<grid2d(W, H, 3), blk2>>>(s1, smooth, 3, H, W, dwbase, kBaseRadius);
+    k_blur_h<<<grid2d(W, H, 3), blk2, 0, stream>>>(pimg, s1, 3, H, W, dwbase, kBaseRadius);
+    k_blur_v<<<grid2d(W, H, 3), blk2, 0, stream>>>(s1, smooth, 3, H, W, dwbase, kBaseRadius);
 
     const int r = kBaseRadius, eh = H + 2 * r, ew = W + 2 * r;
     float* prod = dalloc<float>(trash, (size_t)3 * eh * ew);
@@ -322,13 +380,14 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
     float* tensor = dalloc<float>(trash, nimg);
     int* d_max = dalloc<int>(trash, 1);
     if (!prod || !ptmp || !tensor || !d_max) return fail("structure tensor CUDA alloc failed");
-    k_sobel_prod<<<grid1d((size_t)eh * ew), 256>>>(smooth, prod, H, W, r);
-    k_prod_blur_h<<<grid2d(W, eh, 3), blk2>>>(prod, ptmp, eh, ew, W, dwbase, r);
-    k_prod_blur_v<<<grid2d(W, H, 3), blk2>>>(ptmp, tensor, H, W, eh, dwbase, r);
-    if (!ck(cudaMemset(d_max, 0, sizeof(int)), "memset max")) return fail("CUDA memset failed");
-    k_trace_max<<<grid1d((size_t)H * W), 256>>>(tensor, H, W, d_max);
+    k_sobel_prod<<<grid1d((size_t)eh * ew), 256, 0, stream>>>(smooth, prod, H, W, r);
+    k_prod_blur_h<<<grid2d(W, eh, 3), blk2, 0, stream>>>(prod, ptmp, eh, ew, W, dwbase, r);
+    k_prod_blur_v<<<grid2d(W, H, 3), blk2, 0, stream>>>(ptmp, tensor, H, W, eh, dwbase, r);
+    if (!ck(cudaMemsetAsync(d_max, 0, sizeof(int), stream), "memset max")) return fail("CUDA memset failed");
+    k_trace_max<<<grid1d((size_t)H * W), 256, 0, stream>>>(tensor, H, W, d_max);
     int hmax = 0;
-    if (!ck(cudaMemcpy(&hmax, d_max, sizeof(int), cudaMemcpyDeviceToHost), "copy max")) return fail("CUDA copy failed");
+    if (!ck(cudaMemcpyAsync(&hmax, d_max, sizeof(int), cudaMemcpyDeviceToHost, stream), "copy max")) return fail("CUDA copy failed");
+    if (!ck(cudaStreamSynchronize(stream), "sync max")) return fail("CUDA stream sync failed");
     float max_trace = 0.f;
     std::memcpy(&max_trace, &hmax, sizeof(float));
     max_trace = std::max(max_trace, 0.f) + 1e-6f;
@@ -350,16 +409,16 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
         double se = 0;
         if (!downsampled_dims(kScales[i] * 3.0, h, w, se, "downsampled integration blur")) return false;
         const std::vector<float> wt = gaussian_weights((int)blur_kernel_size(h, w, se), se);
-        float* dwt = copy_weights(wt, trash);
+        float* dwt = copy_weights(wt, trash, stream);
         const size_t cnt = (size_t)3 * h * w;
         float* t1 = dalloc<float>(trash, cnt);
         float* t2 = dalloc<float>(trash, cnt);
         float* low = dalloc<float>(trash, cnt);
         if (!dwt || !t1 || !t2 || !low) return fail("structure tensor CUDA alloc failed");
-        k_bilinear<<<grid2d(w, h, 3), blk2>>>(tensor, t1, 3, H, W, h, w, 1.f / max_trace);
+        k_bilinear<<<grid2d(w, h, 3), blk2, 0, stream>>>(tensor, t1, 3, H, W, h, w, 1.f / max_trace);
         const int kr = (int)wt.size() / 2;
-        k_blur_h<<<grid2d(w, h, 3), blk2>>>(t1, t2, 3, h, w, dwt, kr);
-        k_blur_v<<<grid2d(w, h, 3), blk2>>>(t2, low, 3, h, w, dwt, kr);
+        k_blur_h<<<grid2d(w, h, 3), blk2, 0, stream>>>(t1, t2, 3, h, w, dwt, kr);
+        k_blur_v<<<grid2d(w, h, 3), blk2, 0, stream>>>(t2, low, 3, h, w, dwt, kr);
         st_low[i] = low;
         th[i] = h;
         tw[i] = w;
@@ -379,26 +438,26 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
             double se = 0;
             if (!downsampled_dims(sigma, nh, nw, se, "downsampled blur")) return false;
             const std::vector<float> wt = gaussian_weights((int)blur_kernel_size(nh, nw, se), se);
-            float* dwt = copy_weights(wt, trash);
+            float* dwt = copy_weights(wt, trash, stream);
             const size_t cnt = (size_t)3 * nh * nw;
             float* t1 = dalloc<float>(trash, cnt);
             float* t2 = dalloc<float>(trash, cnt);
             float* nx = dalloc<float>(trash, cnt);
             if (!dwt || !t1 || !t2 || !nx) return fail("structure tensor CUDA alloc failed");
-            k_bilinear<<<grid2d(nw, nh, 3), blk2>>>(cur, t1, 3, H, W, nh, nw, 1.f);
+            k_bilinear<<<grid2d(nw, nh, 3), blk2, 0, stream>>>(cur, t1, 3, H, W, nh, nw, 1.f);
             const int kr = (int)wt.size() / 2;
-            k_blur_h<<<grid2d(nw, nh, 3), blk2>>>(t1, t2, 3, nh, nw, dwt, kr);
-            k_blur_v<<<grid2d(nw, nh, 3), blk2>>>(t2, nx, 3, nh, nw, dwt, kr);
+            k_blur_h<<<grid2d(nw, nh, 3), blk2, 0, stream>>>(t1, t2, 3, nh, nw, dwt, kr);
+            k_blur_v<<<grid2d(nw, nh, 3), blk2, 0, stream>>>(t2, nx, 3, nh, nw, dwt, kr);
             next = nx;
         } else {
             const std::vector<float> wt = gaussian_weights((int)blur_kernel_size(H, W, sigma), sigma);
-            float* dwt = copy_weights(wt, trash);
+            float* dwt = copy_weights(wt, trash, stream);
             float* t1 = dalloc<float>(trash, nimg);
             float* nx = dalloc<float>(trash, nimg);
             if (!dwt || !t1 || !nx) return fail("structure tensor CUDA alloc failed");
             const int kr = (int)wt.size() / 2;
-            k_blur_h<<<grid2d(W, H, 3), blk2>>>(cur, t1, 3, H, W, dwt, kr);
-            k_blur_v<<<grid2d(W, H, 3), blk2>>>(t1, nx, 3, H, W, dwt, kr);
+            k_blur_h<<<grid2d(W, H, 3), blk2, 0, stream>>>(cur, t1, 3, H, W, dwt, kr);
+            k_blur_v<<<grid2d(W, H, 3), blk2, 0, stream>>>(t1, nx, 3, H, W, dwt, kr);
             next = nx;
         }
         int rh = 0, rw = 0;
@@ -409,17 +468,17 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
         if (taps != 2 * 4 + 1 && taps != 2 * 5 + 1)
             return fail("structure tensor band " + std::to_string(i) + " taps must be 9 or 11, got " + std::to_string(taps) +
                         " for an image of " + std::to_string(H) + "x" + std::to_string(W) + " px");
-        float* drwt = copy_weights(rwt, trash);
+        float* drwt = copy_weights(rwt, trash, stream);
         float* resp = dalloc<float>(trash, (size_t)H * W);
         float* rdown = dalloc<float>(trash, (size_t)rh * rw);
         float* rtmp = dalloc<float>(trash, (size_t)rh * rw);
         float* bl = dalloc<float>(trash, (size_t)rh * rw);
         if (!drwt || !resp || !rdown || !rtmp || !bl) return fail("structure tensor CUDA alloc failed");
-        k_band_resp<<<grid2d(W, H, 1), blk2>>>(cur, upsampled ? nullptr : next, upsampled ? next : nullptr, H, W, nh, nw, resp);
-        k_bilinear<<<grid2d(rw, rh, 1), blk2>>>(resp, rdown, 1, H, W, rh, rw, 1.f);
+        k_band_resp<<<grid2d(W, H, 1), blk2, 0, stream>>>(cur, upsampled ? nullptr : next, upsampled ? next : nullptr, H, W, nh, nw, resp);
+        k_bilinear<<<grid2d(rw, rh, 1), blk2, 0, stream>>>(resp, rdown, 1, H, W, rh, rw, 1.f);
         const int kr = (int)rwt.size() / 2;
-        k_blur_h<<<grid2d(rw, rh, 1), blk2>>>(rdown, rtmp, 1, rh, rw, drwt, kr);
-        k_blur_v<<<grid2d(rw, rh, 1), blk2>>>(rtmp, bl, 1, rh, rw, drwt, kr);
+        k_blur_h<<<grid2d(rw, rh, 1), blk2, 0, stream>>>(rdown, rtmp, 1, rh, rw, drwt, kr);
+        k_blur_v<<<grid2d(rw, rh, 1), blk2, 0, stream>>>(rtmp, bl, 1, rh, rw, drwt, kr);
         band_low[i - 1] = bl;
         bh[i - 1] = rh;
         bw[i - 1] = rw;
@@ -434,18 +493,123 @@ bool compute_structure_tensor_cuda(const float* img, int H, int W, StructureTens
     }
     float* d_wl = dalloc<float>(trash, 4);
     if (!d_wl) return fail("structure tensor CUDA alloc failed");
-    if (!ck(cudaMemcpy(d_wl, wl_inv_h, 4 * sizeof(float), cudaMemcpyHostToDevice), "copy wl")) return fail("CUDA copy failed");
+    if (!ck(cudaMemcpyAsync(d_wl, wl_inv_h, 4 * sizeof(float), cudaMemcpyHostToDevice, stream), "copy wl")) return fail("CUDA copy failed");
     float* d_out = dalloc<float>(trash, (size_t)H * W);
     if (!d_out) return fail("structure tensor CUDA alloc failed");
-    k_accumulate<<<grid2d(W, H, 1), blk2>>>(pimg, smooth, st_low[0], th[0], tw[0], st_low[1], th[1], tw[1], st_low[2], th[2],
+    k_accumulate<<<grid2d(W, H, 1), blk2, 0, stream>>>(pimg, smooth, st_low[0], th[0], tw[0], st_low[1], th[1], tw[1], st_low[2], th[2],
                                             tw[2], st_low[3], th[3], tw[3], band_low[0], bh[0], bw[0], band_low[1], bh[1],
                                             bw[1], band_low[2], bh[2], bw[2], d_wl, d_out, H, W);
     if (!ck(cudaGetLastError(), "launch accumulate")) return fail("CUDA structure tensor launch failed");
     out.H = H;
     out.W = W;
     out.f.assign((size_t)H * W, 0.f);
-    if (!ck(cudaMemcpy(out.f.data(), d_out, (size_t)H * W * sizeof(float), cudaMemcpyDeviceToHost), "copy out"))
+    if (!ck(cudaMemcpyAsync(out.f.data(), d_out, (size_t)H * W * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy out"))
         return fail("CUDA copy failed");
+    if (!ck(cudaStreamSynchronize(stream), "sync out")) return fail("CUDA stream sync failed");
+    return true;
+}
+
+// ---- kNN (upstream init): k=3 mean squared distance, entirely on the GPU ----
+// The CPU version walks a spatial hash grid one point at a time (~1.9 s for 52k COLMAP points). The
+// point set is only ~600 KB, so it stays resident in L2 and every thread can brute-force the exact
+// same 3 nearest neighbours: measured ~4 ms on the 4090 for 52k points.
+__global__ void k_knn3_mean_dist2(const float* __restrict__ pos, int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float xi = pos[3 * i + 0], yi = pos[3 * i + 1], zi = pos[3 * i + 2];
+    float b0 = FLT_MAX, b1 = FLT_MAX, b2 = FLT_MAX;
+    for (int j = 0; j < n; j++) {
+        if (j == i) continue;
+        const float dx = pos[3 * j + 0] - xi;
+        const float dy = pos[3 * j + 1] - yi;
+        const float dz = pos[3 * j + 2] - zi;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < b0) {
+            b2 = b1;
+            b1 = b0;
+            b0 = d2;
+        } else if (d2 < b1) {
+            b2 = b1;
+            b1 = d2;
+        } else if (d2 < b2) {
+            b2 = d2;
+        }
+    }
+    const float sum = (n >= 4) ? (b0 + b1 + b2) : (n >= 2 ? (b0 + (n >= 3 ? b1 : 0.f)) : 0.f);
+    const float cnt = (float)(n >= 4 ? 3 : (n >= 2 ? (n >= 3 ? 2 : 1) : 1));
+    out[i] = sum / cnt;
+}
+
+bool knn3_mean_dist2_cuda(const float* pos, int n, float* out) {
+    if (n <= 0) return true;
+    float* d_pos = nullptr;
+    float* d_out = nullptr;
+    if (cudaMalloc(&d_pos, (size_t)n * 3 * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_out, (size_t)n * sizeof(float)) != cudaSuccess) {
+        cudaFree(d_pos);
+        return false;
+    }
+    bool ok = cudaMemcpy(d_pos, pos, (size_t)n * 3 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        const int threads = 256;
+        const int blocks = (n + threads - 1) / threads;
+        k_knn3_mean_dist2<<<blocks, threads>>>(d_pos, n, d_out);
+        ok = cudaGetLastError() == cudaSuccess;
+        if (ok) ok = cudaMemcpy(out, d_out, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    cudaFree(d_pos);
+    cudaFree(d_out);
+    return ok;
+}
+
+// One camera per worker, one stream each: the structure-tensor pass is 100 independent images and used
+// to run them back to back on the default stream (~1.5 s end to end on the 4090 box).
+bool compute_structure_tensors_multi_cuda(const std::vector<const float*>& imgs, const std::vector<int>& heights,
+                                          const std::vector<int>& widths, std::vector<StructureTensorMap*>& outs,
+                                          std::string* err) {
+    const int n = (int)imgs.size();
+    if ((int)heights.size() != n || (int)widths.size() != n || (int)outs.size() != n) {
+        if (err) *err = "structure tensor: mismatched vector sizes";
+        return false;
+    }
+    std::vector<char> ok((size_t)n, 0);
+    std::vector<std::string> errs((size_t)n);
+    // 8 cameras in flight: enough to hide the launch/memcpy latency, and 8 x ~250 MB of arena stays well
+    // inside the 24 GB budget so the training loop afterwards still has room to densify.
+    const int nthreads = std::max(1, std::min(n, 8));
+    std::atomic<int> next{0};
+    auto worker = [&]() {
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) s = nullptr;
+        for (;;) {
+            const int i = next.fetch_add(1);
+            if (i >= n) break;
+            std::string e;
+            ok[(size_t)i] = compute_structure_tensor_cuda(imgs[(size_t)i], heights[(size_t)i], widths[(size_t)i],
+                                                         *outs[(size_t)i], &e, (void*)s)
+                                ? 1
+                                : 0;
+            errs[(size_t)i] = e;
+        }
+        if (s) {
+            cudaStreamSynchronize(s);
+            cudaStreamDestroy(s);
+        }
+    };
+    if (nthreads == 1) {
+        worker();
+    } else {
+        std::vector<std::thread> th;
+        th.reserve((size_t)nthreads);
+        for (int t = 0; t < nthreads; t++) th.emplace_back(worker);
+        for (auto& x : th) x.join();
+    }
+    for (int i = 0; i < n; i++) {
+        if (!ok[(size_t)i]) {
+            if (err) *err = errs[(size_t)i];
+            return false;
+        }
+    }
     return true;
 }
 

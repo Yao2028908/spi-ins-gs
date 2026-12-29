@@ -32,8 +32,22 @@ struct GpuUpstreamSession {
                      float pixel_grad_scale, FreqViewData* freq_out, int loss_slot);
     // One blocking D2H for the whole batch: k slots of three fp64 sums (raw, unnormalized).
     bool flush_losses(int k, double* out3);
+    // Non-blocking variant, double buffered over two "rings" (4 view slots each). flush_losses_async()
+    // queues the D2H + an event at the end of a batch; flush_losses_wait() collects a ring that was
+    // queued at least one batch earlier, so it normally returns without touching the GPU queue.
+    bool flush_losses_async(int ring, int k);
+    bool flush_losses_wait(int ring, int k, double* out3);
 
     void zero_total_grads();
+
+    // ---- v0.7: device-resident density event (event_cuda.h) ----
+    // Runs the event scheduled at `iteration` against the device-resident arrays (select / optimizer
+    // prune / append / survivor compaction never leave VRAM), then refreshes the host copies so the rest
+    // of the training loop is unchanged. Returns false on any CUDA failure; the device state is then
+    // undefined, so the caller must abort instead of falling back to the host path.
+    bool event_apply(const UpstreamOpts& o, const UpstreamPlan& pl, int iteration, Gaussians& g, UpstreamAdam& adam,
+                     UpstreamDensifyStats& stats, UpstreamFreqStats& freq, UpstreamEventResult* res,
+                     const char** err);
 
     // ---- v0.6.2: device-side frequency statistics (CUDA port of upstream UpdateFreqStatsCUDA) ----
     // view_step() with a non-null `freq_out` and IGS_FREQ_GPU=1 (default) keeps the per-view

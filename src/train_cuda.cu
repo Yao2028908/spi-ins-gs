@@ -17,6 +17,7 @@
 #include <cstring>
 #include <vector>
 
+#include "event_cuda.h"
 #include "freq_cuda.h"
 #include "loss.h"
 #include "loss_cuda.h"
@@ -177,11 +178,19 @@ __device__ __forceinline__ void d_sh_basis_grad(const float* d, int degree, floa
 // ---- session state ----------------------------------------------------------
 struct GpuUpstreamSession::Impl {
     int n = 0, rest = 0, cap_n = 0;
+    // malloc'd rows for the parameter / Adam / stats / grad arrays. A device density event appends
+    // children *before* it compacts, so the allocation must hold the densify capacity, not just n.
+    int cap_hint = 0;
+    int capf = 0;  // allocated rows of the frequency accumulators
     // per-view loss-sum slots (device): filled asynchronously, read back once per batch
     double* dloss = nullptr;
     int dloss_cap = 0;
+    // async loss rings: pinned staging + one event per ring
+    double* h_dloss = nullptr;
+    cudaEvent_t lev[2] = {nullptr, nullptr};
+    int lev_ready = 0;
     bool reserve_dloss(int k) {
-        const int need = k * 3;
+        const int need = (k * 3 > 24) ? k * 3 : 24;  // at least the 2 x 4 slots of the async rings
         if (need <= dloss_cap) return true;
         if (dloss) { cudaFree(dloss); dloss = nullptr; dloss_cap = 0; }
         if (cudaMalloc((void**)&dloss, sizeof(double) * (size_t)(need > 0 ? need : 3)) != cudaSuccess) return false;
@@ -253,14 +262,15 @@ struct GpuUpstreamSession::Impl {
     }
     // Grow or shrink the accumulators to n gaussians, keeping the first min(n, old) entries and zeroing
     // the rest -- exactly what std::vector::resize does on the host side.
-    bool reserve_freq(int n) {
+    bool reserve_freq(int n, bool force = false) {
         if (n <= 0) return true;
-        if (n == nfreq && f_plg) return true;
+        if (!force && n == nfreq && f_plg) return true;
+        const int na = (cap_hint > n) ? cap_hint : n;  // headroom for event appends
         unsigned short *vc = nullptr, *eh = nullptr, *el = nullptr, *sk = nullptr, *ps = nullptr, *ph = nullptr;
         float* plg = nullptr;
-        bool ok = alloc(vc, (size_t)n) && alloc(eh, (size_t)n) && alloc(el, (size_t)n) &&
-                  alloc(sk, (size_t)n * 3) && alloc(ps, (size_t)n * 27) && alloc(ph, (size_t)n * 27) &&
-                  alloc(plg, (size_t)n * 27);
+        bool ok = alloc(vc, (size_t)na) && alloc(eh, (size_t)na) && alloc(el, (size_t)na) &&
+                  alloc(sk, (size_t)na * 3) && alloc(ps, (size_t)na * 27) && alloc(ph, (size_t)na * 27) &&
+                  alloc(plg, (size_t)na * 27);
         const int keep = (nfreq > 0) ? (n < nfreq ? n : nfreq) : 0;
         auto fill = [&](auto* dst, auto* src, size_t stride) {
             if (!ok) return;
@@ -271,7 +281,7 @@ struct GpuUpstreamSession::Impl {
                     return;
                 }
             }
-            const size_t have = (size_t)keep * stride, total = (size_t)n * stride;
+            const size_t have = (size_t)keep * stride, total = (size_t)na * stride;
             if (total > have && cudaMemsetAsync(dst + have, 0, sizeof(*dst) * (total - have), 0) != cudaSuccess)
                 ok = false;
         };
@@ -289,6 +299,7 @@ struct GpuUpstreamSession::Impl {
         rel(f_vc); rel(f_eh); rel(f_el); rel(f_sk); rel(f_ps); rel(f_ph); rel(f_plg);
         f_vc = vc; f_eh = eh; f_el = el; f_sk = sk; f_ps = ps; f_ph = ph; f_plg = plg;
         nfreq = n;
+        capf = na;
         return true;
     }
     float b1 = 0.6f, b2 = 0.9985f, eps = 1e-8f;
@@ -339,8 +350,76 @@ struct GpuUpstreamSession::Impl {
         if (p) cudaFree(p);
         p = nullptr;
     }
+    // Grow every device array that is sized by the gaussian count, preserving the live rows.
+    // Called from event_apply() when an event needs more rows than cap_n (the host path grows
+    // its vectors on demand, so the device state has to keep up instead of aborting).
+    template <class T>
+    bool regrow_one(T*& arr, int rows_new, int rows_old, size_t stride) {
+        if (rows_new <= 0) return true;
+        T* np = nullptr;
+        if (cudaMalloc((void**)&np, sizeof(T) * (size_t)rows_new * stride) != cudaSuccess) return false;
+        const int keep = rows_old < rows_new ? rows_old : rows_new;
+        if (arr && keep > 0 &&
+            cudaMemcpy(np, arr, sizeof(T) * (size_t)keep * stride, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            cudaFree(np);
+            return false;
+        }
+        if (keep < rows_new) {
+            T* dst = np + (size_t)keep * stride;
+            if (cudaMemset(dst, 0, sizeof(T) * (size_t)(rows_new - keep) * stride) != cudaSuccess) {
+                cudaFree(np);
+                return false;
+            }
+        }
+        if (arr) cudaFree(arr);
+        arr = np;
+        return true;
+    }
+
+    bool grow_to(int need) {
+        if (need <= cap_n) return true;
+        int cap_new = cap_n > 0 ? cap_n : need;
+        while (cap_new < need) cap_new += (cap_new / 4 > 4096 ? cap_new / 4 : 4096);
+        const int old = cap_n;
+        const size_t r = (size_t)(rest > 0 ? rest : 1);
+        const size_t stride[6] = {3, 3, 4, 1, 3, r};
+        bool ok = regrow_one(mean, cap_new, old, 3) && regrow_one(lscale, cap_new, old, 3) &&
+                  regrow_one(quat, cap_new, old, 4) && regrow_one(opac, cap_new, old, 1) &&
+                  regrow_one(fdc, cap_new, old, 3) && regrow_one(frest, cap_new, old, r);
+        for (int s = 0; s < 6 && ok; s++)
+            ok = regrow_one(am[s], cap_new, old, stride[s]) && regrow_one(av[s], cap_new, old, stride[s]) &&
+                 regrow_one(at[s], cap_new, old, stride[s]);
+        ok = ok && regrow_one(sacc, cap_new, old, 1) && regrow_one(saccabs, cap_new, old, 1) &&
+             regrow_one(sden, cap_new, old, 1) && regrow_one(sever, cap_new, old, 1);
+        ok = ok && regrow_one(mx, cap_new, old, 1) && regrow_one(my, cap_new, old, 1) &&
+             regrow_one(cA, cap_new, old, 1) && regrow_one(cB, cap_new, old, 1) &&
+             regrow_one(cC, cap_new, old, 1) && regrow_one(cov0, cap_new, old, 1) &&
+             regrow_one(cov1, cap_new, old, 1) && regrow_one(cov2, cap_new, old, 1) &&
+             regrow_one(rad, cap_new, old, 1) && regrow_one(op, cap_new, old, 1) &&
+             regrow_one(r0, cap_new, old, 1) && regrow_one(r1, cap_new, old, 1) &&
+             regrow_one(r2, cap_new, old, 1) && regrow_one(zz, cap_new, old, 1) &&
+             regrow_one(valid, cap_new, old, 1);
+        ok = ok && regrow_one(skey, cap_new, old, 1) && regrow_one(skey2, cap_new, old, 1) &&
+             regrow_one(sval, cap_new, old, 1) && regrow_one(sval2, cap_new, old, 1);
+        ok = ok && regrow_one(dcol, cap_new, old, 3) && regrow_one(dop, cap_new, old, 1) &&
+             regrow_one(dm2d, cap_new, old, 2) && regrow_one(dconic, cap_new, old, 3) &&
+             regrow_one(dm2dabs, cap_new, old, 2) && regrow_one(hit, cap_new, old, 1);
+        ok = ok && regrow_one(gmean, cap_new, old, 3) && regrow_one(gls, cap_new, old, 3) &&
+             regrow_one(gquat, cap_new, old, 4) && regrow_one(gopac, cap_new, old, 1) &&
+             regrow_one(gdc, cap_new, old, 3) && regrow_one(grest, cap_new, old, r);
+        if (!ok) return false;
+        cap_n = cap_new;
+        cap_hint = cap_new;
+        const int keep_f = nfreq;
+        if (keep_f > 0 && !reserve_freq(keep_f, true)) return false;
+        return true;
+    }
+
     bool reserve_n(int nn, int rr) {
-        if (nn <= cap_n && rr == rest && mean) return true;
+        if (nn <= cap_n && rr == rest && mean) {
+            this->n = nn;
+            return true;
+        }
         rel(mean); rel(lscale); rel(quat); rel(opac); rel(fdc); rel(frest);
         for (int s = 0; s < 6; s++) { rel(am[s]); rel(av[s]); rel(at[s]); }
         rel(sacc); rel(saccabs); rel(sden); rel(sever);
@@ -349,7 +428,8 @@ struct GpuUpstreamSession::Impl {
         rel(skey); rel(skey2); rel(sval); rel(sval2);
         rel(dcol); rel(dop); rel(dm2d); rel(dconic); rel(dm2dabs); rel(hit);
         rel(gmean); rel(gls); rel(gquat); rel(gopac); rel(gdc); rel(grest);
-        const size_t n = (size_t)(nn > 0 ? nn : 1);
+        const int pan = (cap_hint > nn) ? cap_hint : nn;
+        const size_t n = (size_t)(pan > 0 ? pan : 1);
         const size_t r = (size_t)(rr > 0 ? rr : 1);
         bool ok = alloc(mean, n * 3) && alloc(lscale, n * 3) && alloc(quat, n * 4) && alloc(opac, n) &&
                   alloc(fdc, n * 3) && alloc(frest, n * r);
@@ -365,7 +445,7 @@ struct GpuUpstreamSession::Impl {
              alloc(dm2dabs, n * 2) && alloc(hit, n);
         ok = ok && alloc(gmean, n * 3) && alloc(gls, n * 3) && alloc(gquat, n * 4) && alloc(gopac, n) &&
              alloc(gdc, n * 3) && alloc(grest, n * r);
-        if (ok) { this->n = nn; rest = rr; cap_n = nn; }
+        if (ok) { this->n = nn; rest = rr; cap_n = pan; }
         return ok;
     }
     bool reserve_view(int W, int H) {
@@ -780,7 +860,10 @@ __global__ void k_clamp(int count, float* p, float hi) {
 // ---- session methods ---------------------------------------------------------
 static inline int nblocks(int n) { return (n + 255) / 256; }
 
-GpuUpstreamSession::GpuUpstreamSession(const UpstreamOpts&) { p = new Impl(); }
+GpuUpstreamSession::GpuUpstreamSession(const UpstreamOpts& o) {
+    p = new Impl();
+    p->cap_hint = o.capacity > 0 ? o.capacity : 0;
+}
 GpuUpstreamSession::~GpuUpstreamSession() {
     p->free_all();
     delete p;
@@ -827,6 +910,14 @@ void GpuUpstreamSession::download_params(Gaussians& g) {
     const size_t n = (size_t)g.n;
     if (n == 0 || n > (size_t)s.cap_n) return;
     const size_t r = (size_t)g.rest_count();
+    // The host copies are only synced on demand (log / host fallbacks / export), so size them here.
+    const size_t u = n > 0 ? n : 1;
+    if (g.mean.size() != u * 3) g.mean.resize(u * 3);
+    if (g.log_scale.size() != u * 3) g.log_scale.resize(u * 3);
+    if (g.quat.size() != u * 4) g.quat.resize(u * 4);
+    if (g.opacity_logit.size() != u) g.opacity_logit.resize(u);
+    if (g.f_dc.size() != u * 3) g.f_dc.resize(u * 3);
+    if (g.f_rest.size() != u * r) g.f_rest.resize(u * r);
     cudaMemcpy(g.mean.data(), s.mean, n * 3 * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(g.log_scale.data(), s.lscale, n * 3 * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(g.quat.data(), s.quat, n * 4 * 4, cudaMemcpyDeviceToHost);
@@ -866,6 +957,149 @@ bool GpuUpstreamSession::flush_losses(int k, double* out3) {
     return tck(cudaMemcpy(out3, s.dloss, sizeof(double) * (size_t)k * 3, cudaMemcpyDeviceToHost), "flush losses");
 }
 
+bool GpuUpstreamSession::flush_losses_async(int ring, int k) {
+    Impl& s = *p;
+    if (k <= 0) return true;
+    if (k > 4) k = 4;
+    if (!s.reserve_dloss(k)) return false;
+    if (!s.lev_ready) {
+        if (cudaHostAlloc((void**)&s.h_dloss, sizeof(double) * 3 * 8, cudaHostAllocDefault) != cudaSuccess) return false;
+        for (int i = 0; i < 2; i++)
+            if (cudaEventCreateWithFlags(&s.lev[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        s.lev_ready = 1;
+    }
+    const int r = ring ? 1 : 0;
+    const size_t base = (size_t)r * 12;
+    if (!tck(cudaMemcpyAsync(s.h_dloss + base, s.dloss + base, sizeof(double) * 3 * (size_t)k,
+                             cudaMemcpyDeviceToHost, 0), "loss async")) return false;
+    return tck(cudaEventRecord(s.lev[r], 0), "loss event");
+}
+
+bool GpuUpstreamSession::flush_losses_wait(int ring, int k, double* out3) {
+    Impl& s = *p;
+    if (k <= 0 || !out3) return true;
+    if (k > 4) k = 4;
+    if (!s.lev_ready) return false;
+    const int r = ring ? 1 : 0;
+    if (!tck(cudaEventSynchronize(s.lev[r]), "loss event wait")) return false;
+    std::memcpy(out3, s.h_dloss + (size_t)r * 12, sizeof(double) * 3 * (size_t)k);
+    return true;
+}
+
+bool GpuUpstreamSession::event_apply(const UpstreamOpts& o, const UpstreamPlan& pl, int iteration, Gaussians& g,
+                                    UpstreamAdam& adam, UpstreamDensifyStats& stats, UpstreamFreqStats& freq,
+                                    UpstreamEventResult* res, const char** err) {
+    Impl& s = *p;
+    const char* local = "";
+    if (!err) err = &local;
+    if (s.n <= 0 || s.n != g.n) {
+        *err = "device and host gaussian counts differ";
+        return false;
+    }
+    IgsEventDeviceState st;
+    auto build_state = [&]() {
+        IgsEventDeviceState e;
+        e.n = s.n;
+        e.rest = s.rest;
+        e.cap = s.cap_n;
+        e.mean = s.mean;
+        e.lscale = s.lscale;
+        e.quat = s.quat;
+        e.opac = s.opac;
+        e.fdc = s.fdc;
+        e.frest = s.frest;
+        const int stride[6] = {3, 3, 4, 1, 3, s.rest};
+        for (int k = 0; k < 6; k++) {
+            e.am[k] = s.am[k];
+            e.av[k] = s.av[k];
+            e.at[k] = s.at[k];
+            e.stride[k] = stride[k];
+        }
+        e.sacc = s.sacc;
+        e.saccabs = s.saccabs;
+        e.sden = s.sden;
+        e.sever = s.sever;
+        e.nfreq = s.nfreq;
+        e.f_vc = s.f_vc;
+        e.f_eh = s.f_eh;
+        e.f_el = s.f_el;
+        e.f_sk = s.f_sk;
+        e.f_ps = s.f_ps;
+        e.f_ph = s.f_ph;
+        e.f_plg = s.f_plg;
+        return e;
+    };
+    st = build_state();
+    if (std::getenv("IGS_EVENT_GPU_DEBUG")) {
+        float hb[8] = {0}, hc[8] = {0};
+        int hd[8] = {0};
+        const int q = s.n < 8 ? s.n : 8;
+        cudaMemcpy(hb, s.sacc, sizeof(float) * (size_t)q, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hc, s.saccabs, sizeof(float) * (size_t)q, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hd, s.sden, sizeof(int) * (size_t)q, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr,
+                     "[evdbg] ptrs mean=%p am5=%p at5=%p sacc=%p sden=%p sever=%p fvc=%p fps=%p fplg=%p capf=%d\n",
+                     (void*)s.mean, (void*)s.am[5], (void*)s.at[5], (void*)s.sacc, (void*)s.sden, (void*)s.sever,
+                     (void*)s.f_vc, (void*)s.f_ps, (void*)s.f_plg, s.capf);
+        std::fprintf(stderr, "[evdbg] dev  n=%d cap_n=%d rest=%d nfreq=%d:", s.n, s.cap_n, s.rest, s.nfreq);
+        for (int i = 0; i < q; i++) std::fprintf(stderr, " (%g,%g,%d)", hb[i], hc[i], hd[i]);
+        std::fprintf(stderr, "\n");
+    }
+    int need = 0;
+    bool ev_ok = igs_event_cuda(&st, o, pl, iteration, res, err, &need);
+    for (int attempt = 0; !ev_ok && need > 0 && attempt < 6; attempt++) {
+        if (!s.grow_to(need)) {
+            *err = "device row growth failed";
+            return false;
+        }
+        st = build_state();
+        need = 0;
+        ev_ok = igs_event_cuda(&st, o, pl, iteration, res, err, &need);
+    }
+    if (!ev_ok) return false;
+
+    s.n = st.n;
+    s.nfreq = st.nfreq;
+
+    // Device-authoritative path: the host copies stay unsynced until something actually needs them
+    // (the log line, a host fallback pass, or export). Both bulk copies together are ~120 MB of PCIe
+    // traffic per event, which used to cost more than the event kernels themselves.
+    // IGS_EVENT_MIRROR=1 restores the eager copy for A/B parity checks.
+    static const bool mirror = []() {
+        const char* e = std::getenv("IGS_EVENT_MIRROR");
+        return e && e[0] == '1';
+    }();
+    const int nn = st.n;
+    g.n = nn;
+    // view_step() bails out with NaN when the host parameter arrays are not exactly n-sized, so the
+    // sizes have to follow the count even though the values are only pulled on demand.
+    const size_t un = (size_t)(nn > 0 ? nn : 1);
+    g.mean.resize(un * 3);
+    g.log_scale.resize(un * 3);
+    g.quat.resize(un * 4);
+    g.opacity_logit.resize(un);
+    g.f_dc.resize(un * 3);
+    g.f_rest.resize(un * (size_t)g.rest_count());
+    stats.resize(nn);
+    freq.resize(nn);
+    if (!mirror) {
+        // parity probe: same synchronisation point as the eager mirror, without the bulk copies
+        static const bool synconly = []() {
+            const char* e = std::getenv("IGS_EVENT_SYNC");
+            return e && e[0] == '1';
+        }();
+        if (synconly) cudaDeviceSynchronize();
+    }
+    if (mirror) {
+        download(g, adam, stats);
+        if (!freq_to_host(freq)) {
+            *err = "frequency readback failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 void GpuUpstreamSession::zero_total_grads() {
     Impl& s = *p;
     const size_t n = (size_t)s.n;
@@ -883,6 +1117,7 @@ void GpuUpstreamSession::adam_step(const float lr[6], float max_scale) {
     Impl& s = *p;
     const int n = s.n;
     if (n == 0) return;
+    cudaGetLastError();  // clear any sticky error from earlier stages so the check below is attributable
     float* params[6] = {s.mean, s.lscale, s.quat, s.opac, s.fdc, s.frest};
     float* grads[6] = {s.gmean, s.gls, s.gquat, s.gopac, s.gdc, s.grest};
     const int stride[6] = {3, 3, 4, 1, 3, s.rest};
@@ -908,6 +1143,32 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
                                      float lambda_dssim, float lambda_l2, float scale, bool collect_stats,
                                      float pixel_grad_scale, FreqViewData* freq_out, int loss_slot) {
     Impl& s = *p;
+    // raster block size: 352 blocks at 300^2 leaves every SM at ~34% warp occupancy,
+    // so a smaller block multiplies the block count (one thread still == one pixel).
+    static int raster_bt = -1;
+    if (raster_bt < 0) {
+        const char* e = std::getenv("IGS_RASTER_THREADS");
+        raster_bt = e ? std::atoi(e) : 128;
+        if (raster_bt != 64 && raster_bt != 128 && raster_bt != 256 && raster_bt != 512) raster_bt = 128;
+    }
+    const int rbt = raster_bt;
+    static int hostprof = -1;
+    if (hostprof < 0) {
+        const char* e = std::getenv("IGS_HOSTPROF");
+        hostprof = (e && e[0] == '1') ? 1 : 0;
+    }
+    static long hp_views = 0;
+    auto hp_now = []() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double hp_t = hostprof ? hp_now() : 0.0;
+    auto hp_mark = [&](const char* tag) {
+        if (!hostprof) return;
+        cudaStreamSynchronize(0);
+        const double t = hp_now();
+        if (hp_views < 24) std::fprintf(stderr, "[hp] v%ld %-10s %.3f ms\n", hp_views, tag, (t - hp_t) * 1e3);
+        hp_t = t;
+    };
     const int N = s.n;
     const int W = cam.width, H = cam.height;
     const int np = W * H;
@@ -917,6 +1178,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
     double view_loss = 0.0;
     prof_init_once();
     tck(cudaMemcpy(s.gt, gt, sizeof(float) * (size_t)np * 3, cudaMemcpyHostToDevice), "up gt");
+    hp_mark("gt_upload");
     g_prof.mark(kPProj);
 
     // 1. projection + SH
@@ -935,6 +1197,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         cub::DeviceRadixSort::SortPairs(s.sort_temp, tb, s.skey, s.skey2, s.sval, s.sval2, N, 0, 64);
     }
     const int* order = s.sval2;
+    hp_mark("proj+sort");
     g_prof.mark(kPTcount);
     // 3. tile binning (device counts -> exclusive scan -> fill -> radix by (tile, depth rank))
     const int tx_n = (W + 15) / 16, ty_n = (H + 15) / 16, ntiles = tx_n * ty_n;
@@ -977,6 +1240,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             cub::DeviceRadixSort::SortPairs(s.tile_temp, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
         }
     }
+    hp_mark("tilebin");
     g_prof.mark(kPFwd);
     // 4. tiled forward
     if (total > 0) {
@@ -992,10 +1256,11 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
                                                                           s.cA, s.cB, s.cC, s.rad, s.op, s.r0, s.r1,
                                                                           s.r2, 0, s.out);
         else
-            raster_kernel_tile_forward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
+            raster_kernel_tile_forward<<<(np + rbt - 1) / rbt, rbt>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
                                                              s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.out);
     } else
         cudaMemset(s.out, 0, sizeof(float) * (size_t)np * 3);
+    hp_mark("forward");
     g_prof.mark(kPLoss);
     // 5. upstream loss + image gradient
     // fused single-kernel loss: reads (out, gt), writes dout, returns the loss value
@@ -1030,7 +1295,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             bwd_mode = (ch && *ch == '0') ? 1 : ((sm && *sm == '1') ? 2 : 0);
         }
         if (bwd_mode == 1)
-            raster_kernel_tile_backward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
+            raster_kernel_tile_backward<<<(np + rbt - 1) / rbt, rbt>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
                                                               s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.dout,
                                                               s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs, s.hit);
         else if (bwd_mode == 2)
@@ -1042,6 +1307,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
                                            s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
                                            s.hit);
     }
+    hp_mark("backward");
     g_prof.mark(kPChain);
     // 7. chain rule -> scaled accumulation into the total parameter grads
     static int g_stats_sep = -1;
@@ -1058,6 +1324,8 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         k_stats<<<nblocks(N), 256>>>(N, s.dm2d, s.dm2dabs, s.hit, pixel_grad_scale, s.sacc, s.saccabs, s.sden,
                                      s.sever);
     if (!tck(cudaGetLastError(), "view_step kernels")) return NAN;
+    hp_mark("chain+stats");
+    if (hostprof) hp_views++;
     // 9. optional download of the pre-Adam per-view state for the host frequency pass
     if (freq_out && N > 0) {
         FreqViewData& fv = *freq_out;
