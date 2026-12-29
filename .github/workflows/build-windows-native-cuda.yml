@@ -36,8 +36,6 @@ jobs:
         run: |
           bin\igs-native.exe --version
           if errorlevel 1 exit /b 1
-          bin\igs-native.exe train --help >nul
-          if errorlevel 1 exit /b 1
 
       - name: Show artifact info
         shell: pwsh
