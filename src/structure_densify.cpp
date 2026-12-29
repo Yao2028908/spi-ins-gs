@@ -464,11 +464,11 @@ void upstream_structure_densify(Gaussians& g, const UpstreamOpts& o, UpstreamAda
         const bool high_ratio_and_grad = (high_ratio > o.split_ratio_threshold) && ratio_grad_high;
         const float max_scale = std::exp(std::fmax(g.log_scale[(size_t)i * 3 + 0],
                                                    std::fmax(g.log_scale[(size_t)i * 3 + 1], g.log_scale[(size_t)i * 3 + 2])));
-        const bool small = max_scale <= dense_thr;
-        const bool large = !small;
+        const bool is_small = max_scale <= dense_thr;
+        const bool is_large = !is_small;
         const bool important = vc > o.importance_score_threshold;
-        const bool clone = important && small && (high_ratio_and_grad || clone_grad_high);
-        const bool split = important && large && (high_ratio_and_grad || abs_high);
+        const bool clone = important && is_small && (high_ratio_and_grad || clone_grad_high);
+        const bool split = important && is_large && (high_ratio_and_grad || abs_high);
         const bool ever_vis = have_stats ? (stats->ever_visible.size() == (size_t)n0 ? stats->ever_visible[i] != 0 : true)
                                          : true;
         prune_mask[i] = ((low_ratio > o.prune_ratio_threshold) && valid) || !ever_vis;

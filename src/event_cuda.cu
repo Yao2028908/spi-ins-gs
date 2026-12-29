@@ -199,10 +199,10 @@ __global__ void k_select(EvCfg c, int n0, const float* lscale, const float* sacc
     const float low_ratio = valid ? (float)f_el[i] / vc : 0.f;
     const bool high_ratio_and_grad = (high_ratio > c.split_ratio_threshold) && ratio_grad_high;
     const float max_scale = expf(fmaxf(lscale[i * 3 + 0], fmaxf(lscale[i * 3 + 1], lscale[i * 3 + 2])));
-    const bool small = max_scale <= dense_thr;
+    const bool is_small = max_scale <= dense_thr;
     const bool important = vc > c.importance_score_threshold;
-    const bool is_clone = important && small && (high_ratio_and_grad || clone_grad_high);
-    const bool is_split = important && !small && (high_ratio_and_grad || abs_high);
+    const bool is_clone = important && is_small && (high_ratio_and_grad || clone_grad_high);
+    const bool is_split = important && !is_small && (high_ratio_and_grad || abs_high);
     const bool ever_vis = sever ? (sever[i] != 0) : true;
     prune[i] = (unsigned char)(((low_ratio > c.prune_ratio_threshold) && valid) || !ever_vis);
     clone[i] = (unsigned char)is_clone;
