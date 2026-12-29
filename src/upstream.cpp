@@ -1,4 +1,5 @@
 // upstream.cpp — InstantGS (e2a14b9) schedule / init / densify alignment (see upstream.h)
+#include <cstdlib>
 #include "upstream.h"
 #include "structure.h"  // parallel_for_strided
 
@@ -51,14 +52,19 @@ UpstreamPlan make_upstream_plan(const UpstreamOpts& o) {
         for (int i = std::max(0, start); i < N; i++) pl.batch_size[i] = o.batch_sizes.back();
     }
 
-    // resolution: index = bisect_right(until, i); res_index = index+1 for 0<i<N and index<K else 0
+    // resolution: index = bisect_right(until, i);
+    // benchmark hook: IGS_FULLRES=1 skips the progressive-resolution ladder (A/B of the raster)
+    std::vector<int> res_until = o.res_downscale_until_iter;
+    std::vector<float> res_scales = o.res_downscales;
+    if (const char* fr_ = std::getenv("IGS_FULLRES"); fr_ && fr_[0] == '1') { res_until.clear(); res_scales.clear(); }
+    // res_index = index+1 for 0<i<N and index<K else 0
     for (int i = 0; i < N; i++) {
         int index = 0;
-        for (int u : o.res_downscale_until_iter) if ((int)u <= i) index++;
-        if (i > 0 && i < N && index < (int)o.res_downscale_until_iter.size() &&
-            index < (int)o.res_downscales.size()) {
+        for (int u : res_until) if ((int)u <= i) index++;
+        if (i > 0 && i < N && index < (int)res_until.size() &&
+            index < (int)res_scales.size()) {
             pl.res_index[i] = index + 1;
-            pl.res_scale[i] = o.res_downscales[index];
+            pl.res_scale[i] = res_scales[index];
         } else {
             pl.res_index[i] = 0;
             pl.res_scale[i] = 1.f;
@@ -866,6 +872,11 @@ UpstreamEventResult upstream_apply_event(Gaussians& g, int iteration, const Upst
                 const float score = long_axis_score(stats->accum[i], stats->accum_abs[i], stats->denom[i]);
                 if (score >= thr) parents.push_back(i);
             }
+        }
+        // gaussian budget (InstantGS maxGaussians): a long-axis split may not push n past capacity
+        if (o.capacity > 0) {
+            const int room = o.capacity - g.n;
+            if ((int)parents.size() > room) parents.resize(room > 0 ? (size_t)room : 0);
         }
         const int n_old = g.n;
         for (size_t k = 0; k < parents.size(); k++) long_axis_split_one(g, parents[k], o);

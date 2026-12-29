@@ -74,7 +74,7 @@ static void print_usage() {
         "  --freq-transmittance-threshold F   upstream: active if max T_before > F (default 0.9)\n"
         "  --eta-high-threshold F             upstream: eta > F -> high frequency (default 0.75)\n"
         "  --eta-low-threshold F              upstream: eta <= F -> low frequency (default 0.1)\n"
-        "  --capacity N                       upstream: max gaussians for structure append (default 500000)\n"
+        "  --capacity N                       upstream: max gaussians, caps both structure and long-axis spans (default 500000)\n"
         "  --structure-opacity-ceiling F      upstream: opacity cap after a structure event (default 0.8)\n"
         "  --structure-prune-min-opacity F    upstream: structure prune opacity threshold (default 0.05)\n"
         "  --compact-box-mult F  InstantGS compact_box_mult: tile/eval box scale (default 1.0; Mip-NeRF360 0.25)\n"

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -22,6 +23,18 @@
 #include "loss.h"
 #include "loss_cuda.h"
 #include "raster_bwd_chunk.cuh"  // transposed chunk-parallel backward (fast path)
+#include "raster_rec.cuh"  // IGS_RASTER_REC_PATCH: AoS records + chunked SMEM accumulation
+// IGS_RASTER_REC=0 restores the pre-record rasterizer (A/B and reference comparisons).
+static inline bool igs_rec_enabled() {
+    static int m = -1;
+    if (m < 0) {
+        const char* e = std::getenv("IGS_RASTER_REC");
+        // default OFF: on this dataset (stop~363 slots/pixel) the warp-per-warp reduction costs more
+        // than the chunk kernel's field-split reduction; enable with IGS_RASTER_REC=1
+        m = (e && e[0] == '1') ? 1 : 0;
+    }
+    return m != 0;
+}
 #include "raster_bwd_smem.cuh"  // tiled backward with per-tile SMEM reduction          // fused SMEM upstream loss (L1 + SSIM3 + L2)
 #include "raster_kernel.cuh"  // tiled pixel forward / backward (shared with raster_cuda.cu)
 
@@ -176,6 +189,15 @@ __device__ __forceinline__ void d_sh_basis_grad(const float* d, int degree, floa
 }
 
 // ---- session state ----------------------------------------------------------
+static inline bool igs_fwd_aux() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("IGS_FWD_AUX");
+        v = (e && e[0] == '1') ? 1 : 0;
+    }
+    return v != 0;
+}
+
 struct GpuUpstreamSession::Impl {
     int n = 0, rest = 0, cap_n = 0;
     // malloc'd rows for the parameter / Adam / stats / grad arrays. A device density event appends
@@ -335,6 +357,11 @@ struct GpuUpstreamSession::Impl {
     // view buffers
     int pix_cap = 0;
     float *out = nullptr, *dout = nullptr, *gt = nullptr;
+    // raster_rec path: per-pair AoS records and the per-pixel forward epilogue
+    float4* rec = nullptr;
+    float* tfin = nullptr;
+    int* stopp = nullptr;
+    int pix2_cap = 0;
     // backward accumulators
     float *dcol = nullptr, *dop = nullptr, *dm2d = nullptr, *dconic = nullptr, *dm2dabs = nullptr;
     unsigned char* hit = nullptr;
@@ -448,6 +475,11 @@ struct GpuUpstreamSession::Impl {
         if (ok) { this->n = nn; rest = rr; cap_n = pan; }
         return ok;
     }
+    // IGS_FWD_AUX: tensors the forward emits so the backward needs only one pass
+    float* tbndf = nullptr;   // np * (IGS_AUX_NCH + 1): transmittance at each chunk boundary
+    int* stpf = nullptr;      // np: last slot index this pixel consumed
+    unsigned int* hff = nullptr;  // ntiles * IGS_AUX_CAP: per-slot hit mask
+    int aux_pix_cap = 0, aux_tile_cap = 0;
     bool reserve_view(int W, int H) {
         const size_t np = (size_t)W * H;
         const int ntiles = ((W + 15) / 16) * ((H + 15) / 16);
@@ -455,13 +487,29 @@ struct GpuUpstreamSession::Impl {
         if (np > (size_t)pix_cap || !out) {
             rel(out); rel(dout); rel(gt);
             rel(out); rel(dout); rel(gt);
+            rel(tfin); rel(stopp);
             ok = alloc(out, np * 3) && alloc(dout, np * 3) && alloc(gt, np * 3);
             if (ok) pix_cap = (int)np;
+        }
+        if (np > (size_t)pix2_cap || !tfin) {
+            rel(tfin); rel(stopp);
+            ok = ok && alloc(tfin, np) && alloc(stopp, np);
+            if (ok) pix2_cap = (int)np;
         }
         if (ntiles > tiles_cap || !tcnt) {
             rel(tcnt); rel(tcur); rel(toff);
             ok = ok && alloc(tcnt, ntiles) && alloc(tcur, ntiles) && alloc(toff, ntiles + 1);
             if (ok) tiles_cap = ntiles;
+        }
+        if (np > (size_t)aux_pix_cap || !tbndf) {
+            rel(tbndf); rel(stpf);
+            ok = ok && alloc(tbndf, np * (IGS_AUX_NCH + 1)) && alloc(stpf, np);
+            if (ok) aux_pix_cap = (int)np;
+        }
+        if (ntiles > aux_tile_cap || !hff) {
+            rel(hff);
+            ok = ok && alloc(hff, (size_t)ntiles * IGS_AUX_CAP);
+            if (ok) aux_tile_cap = ntiles;
         }
         return ok;
     }
@@ -470,9 +518,63 @@ struct GpuUpstreamSession::Impl {
         rel(pkey); rel(pkey2); rel(pval); rel(pval2);
         const size_t t = (size_t)(total > 0 ? total : 1);
         const bool ok = alloc(pkey, t) && alloc(pkey2, t) && alloc(pval, t) && alloc(pval2, t);
+        const bool ok2 = alloc(rec, t * 3);
+        if (!ok2) return false;
         if (ok) pairs_cap = total;
         return ok;
     }
+    // ---- device-resident ground-truth image cache --------------------------------
+    // The training loop revisits the same views for thousands of iterations. Uploading the
+    // reference image from pageable host memory costs ~2.1 ms/view at 1200x1200 (17 MB), which
+    // is ~18% of the per-view wall clock and leaves the GPU idle while the CPU drives the copy.
+    // Cache each view's image in VRAM on first use; afterwards the loss kernel reads it directly
+    // and the host is not touched at all.
+    std::map<long long, float*> gt_cache;
+    size_t gt_cache_bytes = 0, gt_cache_budget = 0;
+
+    static long long gt_key(int view_id, int W, int H) {
+        return ((long long)view_id << 40) | ((long long)W << 20) | (long long)H;
+    }
+    void gt_budget_init() {
+        if (gt_cache_budget) return;
+        size_t freemem = 0, totmem = 0;
+        if (cudaMemGetInfo(&freemem, &totmem) != cudaSuccess) freemem = (size_t)2 << 30;
+        gt_cache_budget = freemem / 5 * 2;  // at most 40% of the free VRAM at first use
+        const char* e = std::getenv("IGS_GT_CACHE_MB");
+        if (e && *e) {
+            size_t mb = (size_t)std::atoll(e);
+            if (mb * (size_t)(1 << 20) < gt_cache_budget) gt_cache_budget = mb * (size_t)(1 << 20);
+        }
+        if (gt_cache_bytes > gt_cache_budget) gt_cache_bytes = 0;
+    }
+    // returns a device pointer holding this view's reference image, or nullptr on failure
+    const float* gt_fetch(int view_id, int W, int H, const float* host) {
+        const size_t bytes = sizeof(float) * (size_t)W * (size_t)H * 3;
+        static int cache_on = -1;
+        if (cache_on < 0) { const char* e = std::getenv("IGS_GT_CACHE"); cache_on = (e && e[0] == '0') ? 0 : 1; }
+        if (view_id < 0 || !cache_on) {  // no stable id / disabled: old blocking upload behaviour
+            if (cudaMemcpy(gt, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+            return gt;
+        }
+        gt_budget_init();
+        const long long k = gt_key(view_id, W, H);
+        std::map<long long, float*>::iterator it = gt_cache.find(k);
+        if (it != gt_cache.end()) return it->second;
+        if (gt_cache_bytes + bytes > gt_cache_budget) {  // budget full: fall back, do not evict live data
+            if (cudaMemcpy(gt, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+            return gt;
+        }
+        float* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        if (cudaMemcpy(p, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(p);
+            return nullptr;
+        }
+        gt_cache[k] = p;
+        gt_cache_bytes += bytes;
+        return p;
+    }
+
     bool reserve_temp(void*& p, size_t& cap, size_t bytes) {
         if (bytes <= cap && p) return true;
         if (p) cudaFree(p);
@@ -493,6 +595,10 @@ struct GpuUpstreamSession::Impl {
         rel(out); rel(dout); rel(gt);
         rel(dcol); rel(dop); rel(dm2d); rel(dconic); rel(dm2dabs); rel(hit);
         rel(gmean); rel(gls); rel(gquat); rel(gopac); rel(gdc); rel(grest);
+        for (std::map<long long, float*>::iterator it = gt_cache.begin(); it != gt_cache.end(); ++it)
+            cudaFree(it->second);
+        gt_cache.clear();
+        gt_cache_bytes = 0;
         if (sort_temp) cudaFree(sort_temp);
         if (tile_temp) cudaFree(tile_temp);
         if (scan_temp) cudaFree(scan_temp);
@@ -1141,7 +1247,8 @@ void GpuUpstreamSession::adam_step(const float lr[6], float max_scale) {
 
 double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam, const float* gt, int deg,
                                      float lambda_dssim, float lambda_l2, float scale, bool collect_stats,
-                                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot) {
+                                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot,
+                                     int view_id) {
     Impl& s = *p;
     // raster block size: 352 blocks at 300^2 leaves every SM at ~34% warp occupancy,
     // so a smaller block multiplies the block count (one thread still == one pixel).
@@ -1166,7 +1273,8 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         if (!hostprof) return;
         cudaStreamSynchronize(0);
         const double t = hp_now();
-        if (hp_views < 24) std::fprintf(stderr, "[hp] v%ld %-10s %.3f ms\n", hp_views, tag, (t - hp_t) * 1e3);
+        if (hp_views >= 100 && hp_views < 108)
+            std::fprintf(stderr, "[hp] v%ld %-10s %.3f ms\n", hp_views, tag, (t - hp_t) * 1e3);
         hp_t = t;
     };
     const int N = s.n;
@@ -1177,7 +1285,9 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
     const float compact_mult = g_igs_compact_box_mult;
     double view_loss = 0.0;
     prof_init_once();
-    tck(cudaMemcpy(s.gt, gt, sizeof(float) * (size_t)np * 3, cudaMemcpyHostToDevice), "up gt");
+    // reference image: served from the device cache after the first visit of this view
+    const float* gtdev = s.gt_fetch(view_id, W, H, gt);
+    if (!gtdev) return NAN;
     hp_mark("gt_upload");
     g_prof.mark(kPProj);
 
@@ -1251,15 +1361,51 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             const char* e = std::getenv("IGS_FWD_LINEAR");
             fwd_blk = (e && *e == '1') ? 0 : 1;
         }
-        if (fwd_blk)
+        if (igs_rec_enabled()) {
+            igs_rec_pack_launch(total, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op, s.r0, s.r1, s.r2,
+                                s.rec);
+            igs_rec_fwd_launch(W, H, tx_n, s.toff, s.rec, s.out, s.tfin, s.stopp);
+            if (std::getenv("IGS_REC_STATS")) {
+                static int shown2 = 0;
+                if (shown2++ < 2) {
+                    std::vector<int> hs((size_t)np);
+                    cudaMemcpy(hs.data(), s.stopp, sizeof(int) * (size_t)np, cudaMemcpyDeviceToHost);
+                    std::vector<int> tmax((size_t)tx_n * (size_t)ty_n, 0);
+                    long long sum = 0;
+                    int mx = 0;
+                    for (int yy = 0; yy < H; yy++)
+                        for (int xx = 0; xx < W; xx++) {
+                            const int v = hs[(size_t)yy * W + xx];
+                            sum += v;
+                            mx = v > mx ? v : mx;
+                            int& tm = tmax[(size_t)(yy >> 4) * tx_n + (xx >> 4)];
+                            tm = v > tm ? v : tm;
+                        }
+                    long long tsum = 0;
+                    int tm2 = 0;
+                    for (int v : tmax) { tsum += v; tm2 = v > tm2 ? v : tm2; }
+                    std::fprintf(stderr, "[stop] px mean=%.1f max=%d | tile-max mean=%.1f max=%d n=%zu\n",
+                                 (double)sum / np, mx, (double)tsum / tmax.size(), tm2, tmax.size());
+                }
+            }
+        } else if (fwd_blk && igs_fwd_aux())
+            raster_kernel_tile_forward_blk_aux<<<dim3((unsigned)tx_n, (unsigned)((H + 15) / 16)), 256>>>(
+                W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.out,
+                s.tbndf, s.stpf, s.hff, IGS_AUX_CAP);
+        else if (fwd_blk)
             raster_kernel_tile_forward_blk<<<dim3((unsigned)tx_n, (unsigned)((H + 15) / 16)), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my,
                                                                           s.cA, s.cB, s.cC, s.rad, s.op, s.r0, s.r1,
                                                                           s.r2, 0, s.out);
         else
             raster_kernel_tile_forward<<<(np + rbt - 1) / rbt, rbt>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
                                                              s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.out);
-    } else
+    } else {
         cudaMemset(s.out, 0, sizeof(float) * (size_t)np * 3);
+        if (igs_rec_enabled()) {  // no pair list: the backward epilogue must see stop == 0
+            cudaMemset(s.tfin, 0, sizeof(float) * (size_t)np);
+            cudaMemset(s.stopp, 0, sizeof(int) * (size_t)np);
+        }
+    }
     hp_mark("forward");
     g_prof.mark(kPLoss);
     // 5. upstream loss + image gradient
@@ -1268,7 +1414,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         // launch only: the fp64 sums stay on the device and are copied into this view slot with an
         // async D2D copy, so the host stops waiting for the forward before launching the backward.
         const bool lg = std::getenv("IGS_LOSS_LEGACY") != nullptr;
-        if (!upstream_loss_cuda_launch(s.out, s.gt, W, H, lambda_dssim, lambda_l2, s.dout, lg)) return NAN;
+        if (!upstream_loss_cuda_launch(s.out, gtdev, W, H, lambda_dssim, lambda_l2, s.dout, lg)) return NAN;
         if (!s.reserve_dloss(loss_slot + 1)) return NAN;
         cudaMemcpyAsync(s.dloss + (size_t)loss_slot * 3, upstream_loss_cuda_sums(), sizeof(double) * 3,
                         cudaMemcpyDeviceToDevice, 0);
@@ -1294,7 +1440,11 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             const char* sm = std::getenv("IGS_BWD_SMEM");
             bwd_mode = (ch && *ch == '0') ? 1 : ((sm && *sm == '1') ? 2 : 0);
         }
-        if (bwd_mode == 1)
+        if (igs_rec_enabled())
+            igs_rec_bwd_launch(W, H, tx_n, s.toff, s.pval2, s.rec, s.dout, s.tfin, s.stopp, s.mx, s.my, s.cA,
+                               s.cB, s.cC, s.rad, s.op, s.r0, s.r1, s.r2, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
+                               s.hit);
+        else if (bwd_mode == 1)
             raster_kernel_tile_backward<<<(np + rbt - 1) / rbt, rbt>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
                                                               s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.dout,
                                                               s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs, s.hit);
@@ -1302,6 +1452,10 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             igs_tile_backward_smem_launch(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op,
                                           s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
                                           s.hit);
+        else if (igs_fwd_aux())
+            igs_tile_backward_chunk_launch_aux(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad,
+                                               s.op, s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic,
+                                               s.dm2dabs, s.hit, s.tbndf, s.stpf, s.hff);
         else
             igs_tile_backward_chunk_launch(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op,
                                            s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,

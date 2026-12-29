@@ -29,7 +29,7 @@ struct GpuUpstreamSession {
     // The returned value is 0.0 and is NOT the loss.
     double view_step(const Gaussians& g_host, const Camera& cam, const float* gt, int deg,
                      float lambda_dssim, float lambda_l2, float scale, bool collect_stats,
-                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot);
+                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot, int view_id = -1);
     // One blocking D2H for the whole batch: k slots of three fp64 sums (raw, unnormalized).
     bool flush_losses(int k, double* out3);
     // Non-blocking variant, double buffered over two "rings" (4 view slots each). flush_losses_async()

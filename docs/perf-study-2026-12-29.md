@@ -222,3 +222,49 @@ make -B bench_ops CUDA_GENCODE="... -DIGS_BWD_P2ONLY"           # 只跑 pass2�
 ./bin/loss_check                       # loss/d_img 对拍 + 1080p/4K 计时
 make check                             # 全部回归
 ```
+
+## AoS 记录版光栅（raster_rec.cuh）实测与结论
+
+| 场景 | 参考 | chunk | rec |
+|---|---|---|---|
+| 合成 1200² / N=60000 / 6.14M 对（每 tile 均 1091 槽） | 22.76 ms | 17.51 ms | **2.71 ms** |
+| 真实 insv50（1200²、n≈268k、全分辨率、每像素均 363 槽） | - | **8.28 ms/视角** | 13.06 ms/视角 |
+
+真实数据 kernel 分布（nsys, rec=1, 100 iter, 396 视角）：`raster_kernel_bwd_rec` 13.06 ms/视角 74.8%、
+`raster_kernel_fwd_rec` 1.50 ms 8.6%、`k_tfill` 1.08 ms、`k_pack_records` 0.49 ms。
+
+**结论**：
+1. 真实数据每像素平均扫 **363 槽**（最大 1100），tile 内 256 像素的 stop 分布很宽；不是早期设想的
+   "每 tile 只有几十对"。
+2. rec 版每槽要做 8 个 warp 各 11 个字段的 5 步归约（每槽 440 次 shuffle），而 chunk 版把 11 个字段
+   分摊到 8 个 warp（每槽约 240 次操作）——真实数据下 rec 的归约开销超过它省掉的屏障与标量 load。
+   rec 只在**极长列表**（≥1000 槽/tile）时有压倒性优势。
+3. 该光栅是**延迟受限**而非吞吐受限：每视角 522M 个 pixel-slot 操作，chunk 版 8.28 ms 对应每 SM
+   约 0.35 op/cycle，即 99% 时间在等依赖链（每槽 load→cull→expf→T 更新是串行链）。
+   因此继续优化归约/原子加没有意义，真正的杠杆是**每线程多像素的 ILP**（4 条独立 T 链）与减少屏障。
+4. 开关默认已改为 **OFF**（`IGS_RASTER_REC=1` 显式开启），主路径回到已验证的 chunk 内核。
+
+## 主机侧清零 + ballot pass1 实测
+
+**设备端常驻参考图（`IGS_GT_CACHE`，默认开）**
+真实 insv50、1200² 全分辨率、200 iter：
+
+| 版本 | 时间 | 末点 loss |
+|---|---|---|
+| 每视角 pageable H2D 上传 17MB | 21.29 s | 0.301459 |
+| 设备端缓存（每视角只传一次） | **17.91 / 18.30 s** | 0.300270 / 0.300329 |
+
+热态每视角（IGS_HOSTPROF）：`gt_upload` 由 **2.10 ms → 0.001 ms**。整视角 8.1 ms 里主机只占约
+0.1 ms（tilebin 1.5 / forward 1.2 / backward 5.2 全是 GPU）。缓存键为 (view_id, W, H)，预算取首次
+调用时可用显存的 40%（`IGS_GT_CACHE_MB` 可限），超预算自动回退到临时缓冲不驱逐在用数据。
+
+**warp-ballot 版 pass 1（`IGS_BWD_BALLOT`，默认关）**
+把 pass1 的“每像素对同一 SMEM 字 atomicOr 两次（256 路同址）”换成“整块统一槽位循环 + 每 warp 一次
+ballot + 每槽 1 次 atomicOr”，原子操作少 32 倍。结果：数值与参考内核一致（3e-6），但真实数据
+**慢约 4%**（18.76 vs 17.91 s）。原因：统一循环必须扫满整条列表（均 363 槽），而原版在 ~30 槽后
+T < 1e-4 就 break；省下的原子操作抵不过多扫的 340 槽 cull 测试。结论：SMEM 原子在 sm_89 上不是瓶颈，
+pass1 的瓶颈是 cull + expf 本身。
+
+> 记录一次误判：中途我曾把“BALLOT=0 时 ref vs chunk 相对误差 1.01”判断成原版内核的 bug，
+> 实际是我把原分支 `int stp = kb;` 重排成块内局部变量、遮蔽了外层变量，pass2 拿不到 stp。
+> 修正后原版路径恢复 3e-6。教训：重排 pass1/pass2 共享变量前先确认作用域。

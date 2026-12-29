@@ -13,6 +13,7 @@
 
 #include "raster_bwd_chunk.cuh"
 #include "raster_kernel.cuh"
+#include "raster_rec.cuh"  // IGS_REC_AB
 
 static void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
@@ -94,8 +95,8 @@ int main(int argc, char** argv) {
     struct Grad {
         std::vector<float> dcol, dop, dm2d, dconic, dm2d_abs;
         std::vector<unsigned char> hit;
-    } ga, gb;
-    auto run = [&](Grad& g, bool chunk) {
+    } ga, gb, gd;
+    auto run = [&](Grad& g, int mode) {
         g.dcol.assign((size_t)N * 3, 0.f);
         g.dop.assign(N, 0.f);
         g.dm2d.assign((size_t)N * 2, 0.f);
@@ -116,9 +117,50 @@ int main(int argc, char** argv) {
         ck(cudaMemset(dk, 0, (size_t)N * 3 * 4), "z4");
         ck(cudaMemset(da, 0, (size_t)N * 2 * 4), "z5");
         ck(cudaMemset(dh, 0, (size_t)N), "z6");
-        if (chunk)
+        if (mode == 1)
             igs_tile_backward_chunk_launch(W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op, d_r0,
                                            d_r1, d_r2, 0, d_dout, dc, dp, dm, dk, da, dh);
+        else if (mode == 3) {  // chunk kernel fed by the forward's aux tensors (single pass)
+            const int ty_n2 = (H + 15) / 16;
+            float* d_img; float* d_tbnd; int* d_stp; unsigned int* d_hf;
+            ck(cudaMalloc((void**)&d_img, (size_t)np * 3 * sizeof(float)), "fa");
+            ck(cudaMalloc((void**)&d_tbnd, (size_t)np * (IGS_AUX_NCH + 1) * sizeof(float)), "fb");
+            ck(cudaMalloc((void**)&d_stp, (size_t)np * sizeof(int)), "fc");
+            ck(cudaMalloc((void**)&d_hf, (size_t)tx_n * ty_n2 * IGS_AUX_CAP * sizeof(unsigned int)), "fd");
+            ck(cudaMemset(d_hf, 0, (size_t)tx_n * ty_n2 * IGS_AUX_CAP * sizeof(unsigned int)), "fz");
+            raster_kernel_tile_forward_blk_aux<<<dim3(tx_n, ty_n2), 256>>>(
+                W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op, d_r0, d_r1, d_r2, 0, d_img,
+                d_tbnd, d_stp, d_hf, IGS_AUX_CAP);
+            igs_tile_backward_chunk_launch_aux(W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op,
+                                               d_r0, d_r1, d_r2, 0, d_dout, dc, dp, dm, dk, da, dh, d_tbnd, d_stp,
+                                               d_hf);
+            ck(cudaDeviceSynchronize(), "sync_fwd_aux");
+            {
+                const int px0 = (H / 2) * W + (W / 2);
+                float tbv[5];
+                int stv = 0;
+                ck(cudaMemcpy(tbv, d_tbnd + (size_t)px0 * (IGS_AUX_NCH + 1), sizeof(float) * 5,
+                              cudaMemcpyDeviceToHost), "dbg_tb");
+                ck(cudaMemcpy(&stv, d_stp + px0, sizeof(int), cudaMemcpyDeviceToHost), "dbg_st");
+                std::printf("  [aux] pix(%d,%d) tbnd=%.6g %.6g %.6g %.6g %.6g stp=%d\n", W / 2, H / 2,
+                            (double)tbv[0], (double)tbv[1], (double)tbv[2], (double)tbv[3], (double)tbv[4], stv);
+            }
+            ck(cudaDeviceSynchronize(), "sync_aux");
+            cudaFree(d_img); cudaFree(d_tbnd); cudaFree(d_stp); cudaFree(d_hf);
+        }
+        else if (mode == 2) {
+            float4* d_rec; float *d_tfin, *d_out; int* d_stop;
+            ck(cudaMalloc((void**)&d_rec, (size_t)total * 3 * sizeof(float4)), "ra");
+            ck(cudaMalloc((void**)&d_tfin, np * sizeof(float)), "rb");
+            ck(cudaMalloc((void**)&d_stop, np * sizeof(int)), "rc");
+            ck(cudaMalloc((void**)&d_out, np * 3 * sizeof(float)), "rd");
+            igs_rec_pack_launch(total, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op, d_r0, d_r1, d_r2, d_rec);
+            igs_rec_fwd_launch(W, H, tx_n, d_off, d_rec, d_out, d_tfin, d_stop);
+            igs_rec_bwd_launch(W, H, tx_n, d_off, d_gid, d_rec, d_dout, d_tfin, d_stop, d_mx, d_my, d_cA, d_cB,
+                               d_cC, d_rad, d_op, d_r0, d_r1, d_r2, dc, dp, dm, dk, da, dh);
+            ck(cudaDeviceSynchronize(), "sync_rec");
+            cudaFree(d_rec); cudaFree(d_tfin); cudaFree(d_stop); cudaFree(d_out);
+        }
         else
             raster_kernel_tile_backward<<<(np + 255) / 256, 256>>>(W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA, d_cB,
                                                                    d_cC, d_rad, d_op, d_r0, d_r1, d_r2, 0, d_dout,
@@ -143,23 +185,33 @@ int main(int argc, char** argv) {
         ck(cudaMalloc((void**)&dk, (size_t)N * 3 * 4), "m4");
         ck(cudaMalloc((void**)&da, (size_t)N * 2 * 4), "m5");
         ck(cudaMalloc((void**)&dh, (size_t)N), "m6");
-        auto launch_only = [&](bool chunk) {
-            if (chunk)
+        float4* b_rec; float *b_tfin, *b_out; int* b_stop;
+        ck(cudaMalloc((void**)&b_rec, (size_t)total * 3 * sizeof(float4)), "ba");
+        ck(cudaMalloc((void**)&b_tfin, np * sizeof(float)), "bb");
+        ck(cudaMalloc((void**)&b_stop, np * sizeof(int)), "bc");
+        ck(cudaMalloc((void**)&b_out, np * 3 * sizeof(float)), "bd");
+        igs_rec_pack_launch(total, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op, d_r0, d_r1, d_r2, b_rec);
+        igs_rec_fwd_launch(W, H, tx_n, d_off, b_rec, b_out, b_tfin, b_stop);
+        auto launch_only = [&](int mode) {
+            if (mode == 1)
                 igs_tile_backward_chunk_launch(W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA, d_cB, d_cC, d_rad, d_op,
                                                d_r0, d_r1, d_r2, 0, d_dout, dc, dp, dm, dk, da, dh);
+            else if (mode == 2)
+                igs_rec_bwd_launch(W, H, tx_n, d_off, d_gid, b_rec, d_dout, b_tfin, b_stop, d_mx, d_my, d_cA, d_cB,
+                                   d_cC, d_rad, d_op, d_r0, d_r1, d_r2, dc, dp, dm, dk, da, dh);
             else
                 raster_kernel_tile_backward<<<(np + 255) / 256, 256>>>(W, H, tx_n, d_off, d_gid, d_mx, d_my, d_cA,
                                                                        d_cB, d_cC, d_rad, d_op, d_r0, d_r1, d_r2, 0,
                                                                        d_dout, dc, dp, dm, dk, da, dh);
         };
-        auto bench = [&](bool chunk, const char* nm) {
-            for (int i = 0; i < 5; i++) launch_only(chunk);
+        auto bench = [&](int mode, const char* nm) {
+            for (int i = 0; i < 5; i++) launch_only(mode);
             ck(cudaDeviceSynchronize(), "sync");
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
             cudaEventRecord(e0);
-            for (int i = 0; i < iters; i++) launch_only(chunk);
+            for (int i = 0; i < iters; i++) launch_only(mode);
             cudaEventRecord(e1);
             ck(cudaEventSynchronize(e1), "evsync");
             float ms = 0.f;
@@ -168,12 +220,15 @@ int main(int argc, char** argv) {
                         (double)ms * 1e6 / ((double)iters * (double)total));
         };
         std::printf("kernel-only timing, %d iters, %d pairs:\n", iters, total);
-        bench(false, "ref");
-        bench(true, "chunk");
+        bench(0, "ref");
+        bench(1, "chunk");
+        bench(2, "rec");
         cudaFree(dc); cudaFree(dp); cudaFree(dm); cudaFree(dk); cudaFree(da); cudaFree(dh);
     }
-    run(ga, false);
-    run(gb, true);
+    run(ga, 0);
+    run(gb, 1);
+    Grad gc;
+    run(gc, 2);
 
     auto cmp = [&](const char* nm, const std::vector<float>& a, const std::vector<float>& b) {
         double mxd = 0, sc = 0, sum = 0;
@@ -184,10 +239,14 @@ int main(int argc, char** argv) {
             sc = std::fmax(sc, std::fabs((double)a[i]));
             if (d > mxd) { mxd = d; arg = (int)i; }
         }
-        std::printf("  %-9s maxabs=%.4e  (|ref|max=%.3e, rel=%.2e)  mean=%.2e\n", nm, mxd, sc,
+        std::printf("  %-9s maxabs=%.4e  (|ref|max=%.3e, rel=%.2e)  mean=%.2e", nm, mxd, sc,
                     sc > 0 ? mxd / sc : 0.0, sum / (double)a.size());
+        if (arg >= 0)
+            std::printf("  @%d ref=%.6g got=%.6g", arg, (double)a[arg], (double)b[arg]);
+        std::printf("\n");
         return mxd;
     };
+    run(gd, 3);
     std::printf("ref vs chunk:\n");
     cmp("dcol", ga.dcol, gb.dcol);
     cmp("dop", ga.dop, gb.dop);
@@ -197,5 +256,23 @@ int main(int argc, char** argv) {
     int hd = 0;
     for (size_t i = 0; i < ga.hit.size(); i++) hd += (ga.hit[i] != gb.hit[i]) ? 1 : 0;
     std::printf("  hit      differing entries=%d\n", hd);
+    std::printf("ref vs rec:\n");
+    cmp("dcol", ga.dcol, gc.dcol);
+    cmp("dop", ga.dop, gc.dop);
+    cmp("dm2d", ga.dm2d, gc.dm2d);
+    cmp("dconic", ga.dconic, gc.dconic);
+    cmp("dm2d_abs", ga.dm2d_abs, gc.dm2d_abs);
+    int hd2 = 0;
+    for (size_t i = 0; i < ga.hit.size(); i++) hd2 += (ga.hit[i] != gc.hit[i]) ? 1 : 0;
+    std::printf("  hit      differing entries=%d\n", hd2);
+    std::printf("ref vs chunk_aux:\n");
+    cmp("dcol", ga.dcol, gd.dcol);
+    cmp("dop", ga.dop, gd.dop);
+    cmp("dm2d", ga.dm2d, gd.dm2d);
+    cmp("dconic", ga.dconic, gd.dconic);
+    cmp("dm2d_abs", ga.dm2d_abs, gd.dm2d_abs);
+    int hd3 = 0;
+    for (size_t i = 0; i < ga.hit.size(); i++) hd3 += (ga.hit[i] != gd.hit[i]) ? 1 : 0;
+    std::printf("  hit      differing entries=%d\n", hd3);
     return 0;
 }

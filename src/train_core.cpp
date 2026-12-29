@@ -515,7 +515,7 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
                 gsess->view_step(g, cam, gt.data(), pl.sh_degree[it], o.lambda_dssim, o.lambda_l2, 1.f / (float)k,
                                  it <= stats_until && (int)stats.accum.size() == g.n,
                                  pixel_gradient_scale(cam.width * cam.height),
-                                 collect_freq ? &fv.vd : nullptr, (it & 1) * 4 + bi);
+                                 collect_freq ? &fv.vd : nullptr, (it & 1) * 4 + bi, ci);
                 if (collect_freq) {
                     fv.ci = ci;
                     const uint64_t seed_base = (uint64_t)(cfg.seed ? cfg.seed : 12345u);

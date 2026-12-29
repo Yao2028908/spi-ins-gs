@@ -308,6 +308,14 @@ __global__ void k_iota(int* dst, int n) {
 }
 
 // densifyAndCloneCUDA: full parameter copy, fresh Adam moments, zeroed stats
+// long-axis split is capped by the gaussian budget (InstantGS maxGaussians): keep only the
+// first `room` parents in index order, so the result does not depend on scheduling.
+__global__ void k_clamp_mask(const unsigned char* pmask, const int* off, unsigned char* out, int room, int n0) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n0) return;
+    out[i] = (pmask[i] && off[i] < room) ? (unsigned char)1 : (unsigned char)0;
+}
+
 struct EvPtrs {
     float* am[6];
     float* av[6];
@@ -1096,14 +1104,10 @@ bool igs_event_cuda(IgsEventDeviceState* stp, const UpstreamOpts& o, const Upstr
         }
         res->split_parents = n_parents;
         if (n_parents > 0) {
-            if ((long long)st.n + n_parents > (long long)st.cap) {
-                if (need_out) *need_out = st.n + n_parents;
-                *err = "event: need growth";
-                return false;
-            }
             const int n = st.n;
             const int nb = (n + 255) / 256;
-            k_mask_to_i32<<<nb, 256>>>(s.split, s.f32a, n);
+            const unsigned char* mask = s.split;
+            k_mask_to_i32<<<nb, 256>>>(mask, s.f32a, n);
             if (ev_check(__LINE__) != cudaSuccess) {
                 *err = "event: long axis mask convert failed";
                 return false;
@@ -1113,16 +1117,51 @@ bool igs_event_cuda(IgsEventDeviceState* stp, const UpstreamOpts& o, const Upstr
                 *err = "event: long axis offset scan mismatch";
                 return false;
             }
-            k_append_longaxis<<<nb, 256>>>(c, n, st.rest, st.mean, st.lscale, st.quat, st.opac, st.fdc, st.frest,
-                                          s.dptrs, st.sacc, st.saccabs, st.sden, st.sever,
-                                          st.nfreq, st.f_vc, st.f_eh, st.f_el, st.f_sk, st.f_ps, st.f_ph, st.f_plg,
-                                          s.split, s.poff, n);
-            if (ev_check(__LINE__) != cudaSuccess) {
-                *err = "event: k_append_longaxis failed";
-                return false;
+            // gaussian budget: a long-axis split may not push n past capacity
+            int room = (c.capacity > 0) ? c.capacity - st.n : n_parents;
+            if (room < 0) room = 0;
+            if (room < n_parents) {
+                if (cudaMemsetAsync(s.prune, 0, (size_t)n) != cudaSuccess) {
+                    *err = "event: clamp mask clear failed";
+                    return false;
+                }
+                k_clamp_mask<<<nb, 256>>>(mask, s.poff, s.prune, room, n);
+                k_mask_to_i32<<<nb, 256>>>(s.prune, s.f32a, n);
+                if (ev_check(__LINE__) != cudaSuccess) {
+                    *err = "event: long axis clamp failed";
+                    return false;
+                }
+                int clamped = 0;
+                if (!scan_excl(s, s.f32a, s.poff, n, &clamped) || clamped != room) {
+                    *err = "event: long axis clamp scan mismatch";
+                    return false;
+                }
+                mask = s.prune;
+                n_parents = room;
+                res->split_parents = room;
             }
-            st.n = n + n_parents;
-            if (st.nfreq > 0) st.nfreq = st.n;  // freq->grow: children start zeroed (written above)
+            if (n_parents <= 0) {
+                if (!zero_stats(st)) {
+                    *err = "event: long axis stats clear failed";
+                    return false;
+                }
+            } else {
+                if ((long long)st.n + n_parents > (long long)st.cap) {
+                    if (need_out) *need_out = st.n + n_parents;
+                    *err = "event: need growth";
+                    return false;
+                }
+                k_append_longaxis<<<nb, 256>>>(c, n, st.rest, st.mean, st.lscale, st.quat, st.opac, st.fdc, st.frest,
+                                              s.dptrs, st.sacc, st.saccabs, st.sden, st.sever,
+                                              st.nfreq, st.f_vc, st.f_eh, st.f_el, st.f_sk, st.f_ps, st.f_ph, st.f_plg,
+                                              mask, s.poff, n);
+                if (ev_check(__LINE__) != cudaSuccess) {
+                    *err = "event: k_append_longaxis failed";
+                    return false;
+                }
+                st.n = n + n_parents;
+                if (st.nfreq > 0) st.nfreq = st.n;  // freq->grow: children start zeroed (written above)
+            }
         }
         // UpstreamDensifyStats::resize(n): all zero, sized to the post-split count
         if (!zero_stats(st)) {
