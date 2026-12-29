@@ -48,8 +48,8 @@ for p in "${pids[@]}"; do wait $p; done
 $NVCC -shared build/csrc/*.o -o flashsfm/libflashsfm.so
 
 # --- native C++ SfM core -------------------------------------------------------
-if [ ! -f "$CUDA_INC/cublas_v2.h" ] || [ ! -f "$CUDA_INC/cusolverDn.h" ]; then
-  echo "missing cuBLAS/cuSOLVER headers in $CUDA_INC; run setup/install.sh first" >&2
+if [ ! -f "$CUDA_INC/cuda_runtime.h" ]; then
+  echo "missing CUDA runtime headers in $CUDA_INC; run setup/install.sh first" >&2
   exit 1
 fi
 if [ ! -f "$JPG_INC/turbojpeg.h" ]; then
@@ -68,7 +68,7 @@ for f in pipeline export image main; do
   fi
 done
 
-LINK_EXTRA=(-L$CUDA_LIB -lcublas -lcusolver -lcudart -lturbojpeg)
+LINK_EXTRA=(-L$CUDA_LIB -lcudart -lturbojpeg)
 RPATH=(-Xlinker "-rpath,\$ORIGIN/flashsfm" -Xlinker "-rpath,$CUDA_LIB")
 if [ -n "$JPG_LIB" ]; then
   LINK_EXTRA+=(-L$JPG_LIB)

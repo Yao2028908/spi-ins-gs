@@ -7,10 +7,6 @@ set -eo pipefail; cd "$(dirname "$0")/.."; ROOT=$PWD; mkdir -p toolchain; T=$ROO
 [ -x $M ] || { curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -O bin/micromamba > $M; chmod +x $M; }
 bash setup/third_party.sh
 [ -x $T/cuda/bin/nvcc ] || { C="-p $T/cuda -c nvidia/label/cuda-12.6.3 -c conda-forge"; $M create -y -q $C cuda-nvcc cuda-cudart-dev; }
-# cuBLAS / cuSOLVER for the native C++ SfM executable (flashsfm_sfm)
-if [ ! -f $T/cuda/include/cublas_v2.h ] || [ ! -f $T/cuda/include/cusolverDn.h ]; then
-  $M install -y -q -p $T/cuda -c conda-forge libcublas-dev libcusolver-dev
-fi
 if ! $T/igs/bin/python -c 'import instantgs, simplejpeg' 2>/dev/null; then
   rm -rf $T/igs; CONDA_OVERRIDE_CUDA=12.9 $M create -y -q -p $T/igs -f setup/env.yml
   (cd third_party/InstantGS; PATH=$T/igs/bin:$PATH MAX_JOBS=${MAX_JOBS:-3} $T/igs/bin/python -m pip install --no-build-isolation .); $T/igs/bin/python -m pip install simplejpeg==1.10.1

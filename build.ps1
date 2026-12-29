@@ -1,6 +1,8 @@
 # Native Windows build of the C++ SfM executable (MSVC + CUDA Toolkit + vcpkg libjpeg-turbo).
+# The result is a single self-contained flashsfm_sfm.exe: static CRT (/MT), static TurboJPEG and
+# static CUDA runtime (cudart_static); no cuBLAS/cuSOLVER or CUDA DLLs are required at runtime.
 # Run from a "x64 Native Tools Command Prompt for VS 2022" (or after ilammy/msvc-dev-cmd):
-#   vcpkg install libjpeg-turbo:x64-windows-static
+#   vcpkg install 'libjpeg-turbo[turbojpeg]:x64-windows-static'
 #   pwsh -File build.ps1
 param(
   [string]$CudaPath = $env:CUDA_PATH,
@@ -65,20 +67,8 @@ if (-not ($jpgLibs | Where-Object { $_ -match '(?i)turbojpeg' })) {
 }
 Write-Host ("vcpkg libs: " + (($jpgLibs | ForEach-Object { Split-Path $_ -Leaf }) -join ", "))
 $linkArgs = @("/NOLOGO", "/OUT:$exe", "/LIBPATH:$cudaLib", "/LIBPATH:$vcpkgLib") + $objs +
-  @("cublas.lib", "cusolver.lib", "cudart.lib") + $jpgLibs
+  @("cudart_static.lib", "ws2_32.lib", "winmm.lib", "advapi32.lib") + $jpgLibs
 & link.exe @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
-
-# CUDA runtime DLLs needed next to the exe
-$patterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll",
-              "cusparse64_*.dll", "nvJitLink*.dll")
-foreach ($pat in $patterns) {
-  Get-ChildItem (Join-Path $CudaPath "bin") -Filter $pat -ErrorAction SilentlyContinue |
-    Copy-Item -Destination $out -Force
-}
-$zip = Join-Path $out "flashsfm_sfm-windows-x64-cuda12.6.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $out "flashsfm_sfm.exe"), (Join-Path $out "*.dll") -DestinationPath $zip
-Write-Host "built: $exe"
-Write-Host "zip:   $zip"
-Get-ChildItem $out | Select-Object Name, Length | Format-Table -AutoSize
+$mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+Write-Host "built: $exe ($mb MB, single self-contained file)"

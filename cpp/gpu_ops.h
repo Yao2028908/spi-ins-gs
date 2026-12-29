@@ -1,4 +1,5 @@
-// GPU helpers used by the C++ SfM core: cuBLAS / cuSOLVER wrappers and a few small kernels.
+// GPU helpers used by the C++ SfM core: self-contained CUDA kernels for GEMM, SPD Cholesky /
+// triangular solves and a few small elementwise operations (no cuBLAS / cuSOLVER dependency).
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -25,7 +26,7 @@ void undistort_kp(const float4 *kp, float4 *out, const float2 *pp, int N, int K,
 
 void scale_f32(float *x, long long n, float s);
 
-// cuBLAS row-major helpers. Matrices are row-major; C = alpha * op(A) * op(B) + beta * C is only used as
+// Row-major GEMM helpers; C = alpha * op(A) * op(B) + beta * C is only used as
 // "gemm_nt" (A B^T) and "matmul" (A B) below.
 bool half_gemm_nt(const __half *A, const __half *B, __half *C, int M, int N, int K);
 // batched row-major C[b] = A[b] B[b]^T, A[b] M x K, B[b] N x K, C[b] M x N
@@ -36,7 +37,7 @@ bool matmul_f32(const float *A, const float *B, float *C, int M, int N, int K, f
 bool matmul_f32_abt(const float *A, const float *B, float *C, int M, int N, int K, float alpha = 1.0f,
                     float beta = 0.0f);
 
-// Dense symmetric positive definite solves with cuSOLVER (column-major; symmetric matrices are unchanged by the view)
+// Dense symmetric positive definite solves on the GPU (column-major; symmetric matrices are unchanged by the view)
 // A: n*n (overwritten by the Cholesky factor), B: n*nrhs column-major (overwritten by the solution)
 bool spd_solve(float *A, float *B, int n, int nrhs);
 // A: n*n symmetric (overwritten by the factor), Inv: n*n output (symmetric, row/column-major identical)

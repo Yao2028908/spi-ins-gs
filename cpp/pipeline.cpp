@@ -1,5 +1,5 @@
 // C++ port of flashsfm/pipeline.py + backend.py (SfM core, no Python, no PyTorch).
-// GPU work: existing CUDA kernels (csrc/*.cu via libflashsfm.so) + cuBLAS/cuSOLVER (cpp/gpu_ops.cu).
+// GPU work: existing CUDA kernels (csrc/*.cu via libflashsfm.so) + self-contained CUDA dense kernels (cpp/gpu_ops.cu).
 #include "core.h"
 #include "gpu_ops.h"
 #include "sfm_c.h"
@@ -633,7 +633,7 @@ struct Solver {
                         cudaMemcpyDeviceToDevice);
       }
       if (!half_gemm_nt_batched(A.p, B.p, S.p, n, k, k, 128))
-        throw std::runtime_error("cuBLAS batched GEMM failed");
+        throw std::runtime_error("batched half GEMM failed");
       fs_match((const uint16_t *)S.p, k, n, p0, pairs_d.p, ck_d.p, best.p, col.p, m_d.p + (size_t)p0 * Mmax,
                nm_d.p + p0, Mmax, 0.8f, 0.7f);
     }
