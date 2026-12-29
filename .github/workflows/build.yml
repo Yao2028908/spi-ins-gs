@@ -100,7 +100,7 @@ jobs:
       - name: Install libjpeg-turbo (vcpkg, static x64)
         run: |
           $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe' } else { 'C:\vcpkg\vcpkg.exe' }
-          & $vcpkg install libjpeg-turbo:x64-windows-static --disable-metrics
+          & $vcpkg install 'libjpeg-turbo[turbojpeg]:x64-windows-static' --disable-metrics
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build native Windows executable
