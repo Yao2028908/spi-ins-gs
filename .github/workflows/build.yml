@@ -76,7 +76,7 @@ jobs:
           $exe = Join-Path $env:RUNNER_TEMP 'cuda_12.6.3_windows_network.exe'
           curl.exe -L --retry 4 --retry-delay 5 -o $exe $url
           if ($LASTEXITCODE -ne 0) { throw "CUDA installer download failed" }
-          $pkgs = @('-s', 'nvcc_12.6', 'cudart_12.6', 'cublas_12.6', 'cublas_dev_12.6', 'cusolver_12.6', 'cusolver_dev_12.6', 'visual_studio_integration_12.6')
+          $pkgs = @('-s', 'nvcc_12.6', 'cudart_12.6', 'cublas_12.6', 'cublas_dev_12.6', 'cusolver_12.6', 'cusolver_dev_12.6', 'cusparse_12.6', 'visual_studio_integration_12.6')
           $p = Start-Process -FilePath $exe -ArgumentList $pkgs -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             Write-Host "CUDA installer exit code: $($p.ExitCode)"
@@ -107,9 +107,12 @@ jobs:
         run: |
           pwsh -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Arch sm_89
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\build_win\flashsfm_sfm.exe --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem build_win | Select-Object Name, Length | Format-Table -AutoSize
+          & dumpbin /NOLOGO /DEPENDENTS .\build_win\flashsfm_sfm.exe | Select-String -Pattern '\.dll'
+          & .\build_win\flashsfm_sfm.exe --help
+          $code = $LASTEXITCODE
+          Write-Host "flashsfm_sfm.exe --help exit code: $code"
+          if ($code -ne 0) { exit $code }
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
