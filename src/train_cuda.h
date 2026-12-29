@@ -24,11 +24,28 @@ struct GpuUpstreamSession {
     // chain rule accumulated into the total grads with `scale`; densify stats when
     // `collect_stats`. When `freq_out` is non-null the per-view data needed by the host
     // frequency statistics is downloaded into it.
+    // `loss_slot` is this view's index inside the current batch: the loss sums are copied
+    // asynchronously into a device slot and read back once by flush_losses() at the batch end.
+    // The returned value is 0.0 and is NOT the loss.
     double view_step(const Gaussians& g_host, const Camera& cam, const float* gt, int deg,
                      float lambda_dssim, float lambda_l2, float scale, bool collect_stats,
-                     float pixel_grad_scale, FreqViewData* freq_out);
+                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot);
+    // One blocking D2H for the whole batch: k slots of three fp64 sums (raw, unnormalized).
+    bool flush_losses(int k, double* out3);
 
     void zero_total_grads();
+
+    // ---- v0.6.2: device-side frequency statistics (CUDA port of upstream UpdateFreqStatsCUDA) ----
+    // view_step() with a non-null `freq_out` and IGS_FREQ_GPU=1 (default) keeps the per-view
+    // dL/dpixel on the device (D2D into a per-view slot) and sets freq_out->gpu_slot instead of
+    // downloading the whole pre-Adam projection record. The caller then runs freq_stats() after
+    // Adam -- projection buffers still hold this view's pre-Adam values, params are post-Adam --
+    // and pulls the accumulators back once per density event with freq_to_host().
+    bool freq_stats(int slot, int ci, const Camera& cam, const StructureTensorMap& st, const UpstreamOpts& o,
+                    bool probes, uint32_t seed0, uint32_t seed1, const char** err);
+    bool freq_to_host(UpstreamFreqStats& fs);  // one D2H; call only at density-event boundaries
+    bool freq_device_mode() const;            // true once the device accumulators have been used
+
     // Adam for all six slots with per-slot learning rates; log_scale slot gets the max_scale cap.
     void adam_step(const float lr[6], float max_scale);
 

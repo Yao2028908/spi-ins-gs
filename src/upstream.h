@@ -182,6 +182,7 @@ struct FreqViewData {
     std::vector<unsigned char> hit;  // n : rasterizer T_before > freq_transmittance_threshold flag
     std::vector<float> d_out;      // W*H*3 per-view dL/dpixel (per-view mean loss)
     uint32_t seed0 = 0, seed1 = 0; // upstream freqSeedHash(seed ^ (step * kMaxBatchViews + draw index))
+    int gpu_slot = -1;             // v0.6.2: index of this view's dL/dpixel slot on the device (-1 = host path)
 };
 
 // upstream statistics.cpp freqSeedHash

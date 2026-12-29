@@ -23,11 +23,11 @@ CORE_SRC := src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp src/densify.cpp src
 TEST_SRC := src/raster_cpu.cpp src/loss.cpp src/pipeline.cpp src/densify.cpp src/train_core.cpp src/image_io.cpp \
             src/upstream.cpp src/structure.cpp src/structure_densify.cpp
 CUDA_OBJ  = $(patsubst src/%.cpp,bin/%_cuda.o,$(CORE_SRC)) bin/main_cuda.o
-HDRS      := $(wildcard src/*.h) src/raster_kernel.cuh
+HDRS      := $(wildcard src/*.h) $(wildcard src/*.cuh)   # every .cuh: new kernels must retrigger builds
 
-.PHONY: all check cpu cuda windows-cross sh_check gradcheck_loss gradcheck_loss_up upstream_check structure_check structure_gpu_check gradcheck smoke densify threads kernel_sim tile_check tile_kernel_sim ply_check bench clean
+.PHONY: all check cpu cuda bench_ops windows-cross sh_check gradcheck_loss gradcheck_loss_up upstream_check structure_check structure_gpu_check gradcheck smoke densify threads kernel_sim tile_check tile_kernel_sim ply_check bench clean
 
-all: cpu
+all: cuda
 
 cpu: bin/igs-native
 
@@ -134,14 +134,41 @@ bin/structure_gpu_check: tests/structure_gpu_check.cu src/structure.cpp src/stru
 check: sh_check gradcheck_loss gradcheck_loss_up upstream_check structure_check gradcheck smoke densify threads kernel_sim tile_check tile_kernel_sim ply_check
 
 # ---- CUDA build: raster_cuda.cu via nvcc, everything else with -DIGS_WITH_CUDA ----
-bin/igs-native-cuda: $(CORE_SRC) src/main.cpp $(HDRS) src/raster_cuda.cu src/structure_cuda.cu src/train_cuda.cu | bin
+bin/igs-native-cuda: $(CORE_SRC) src/main.cpp $(HDRS) src/raster_cuda.cu src/structure_cuda.cu src/train_cuda.cu src/loss_cuda.cu src/freq_cuda.cu | bin
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/raster_cuda.cu -o bin/raster_cuda.o
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/loss_cuda.cu -o bin/loss_cuda_kernel.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/structure_cuda.cu -o bin/structure_cuda_kernel.o
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/freq_cuda.cu -o bin/freq_cuda_kernel.o
 	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/train_cuda.cu -o bin/train_cuda.o
 	@for f in $(CORE_SRC) src/main.cpp; do \
-		$(CXX) $(CXXFLAGS) -pthread -DIGS_WITH_CUDA -c $$f -o bin/$$(basename $$f .cpp)_cuda.o || exit 1; \
+		$(CXX) $(CXXFLAGS) -pthread -DIGS_WITH_CUDA -ffunction-sections -fdata-sections \
+			-c $$f -o bin/$$(basename $$f .cpp)_cuda.o || exit 1; \
 	done
-	$(NVCC) -O2 $(CUDA_GENCODE) -cudart shared -Xcompiler -pthread -o $@ bin/raster_cuda.o bin/structure_cuda_kernel.o bin/train_cuda.o $(CUDA_OBJ) $(CUDA_LDFLAGS)
+	$(NVCC) -O2 $(CUDA_GENCODE) -cudart shared -Xcompiler -pthread -Xlinker --gc-sections -o $@ \
+		bin/raster_cuda.o bin/structure_cuda_kernel.o bin/train_cuda.o bin/loss_cuda_kernel.o \
+		bin/freq_cuda_kernel.o $(CUDA_OBJ) $(CUDA_LDFLAGS)
+
+# ---- per-operator CUDA benchmark (tools/bench_ops.cpp) ----
+bin/bwd_ab: tools/bwd_ab.cu $(HDRS) | bin
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Isrc -o $@ tools/bwd_ab.cu $(CUDA_LDFLAGS)
+
+bin/loss_check: tools/loss_check.cpp src/loss_cuda.cu $(HDRS) | bin
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Isrc -o $@ tools/loss_check.cpp src/loss_cuda.cu $(CUDA_LDFLAGS)
+
+bin/bench_ops: tools/bench_ops.cpp src/train_cuda.cu src/raster_cuda.cu src/structure_cuda.cu src/loss_cuda.cu $(CORE_SRC) $(HDRS) | bin
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/train_cuda.cu -o bin/bench_train_cuda.o
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c tools/bench_ops.cpp -o bin/bench_ops.o
+	$(NVCC) -O2 -std=c++17 $(CUDA_GENCODE) -DIGS_WITH_CUDA -Xcompiler -Wall,-Wextra,-Isrc -c src/loss_cuda.cu -o bin/bench_loss_cuda.o
+	@for f in $(CORE_SRC); do \
+		$(CXX) $(CXXFLAGS) -pthread -DIGS_WITH_CUDA -c $$f -o bin/bench_$$(basename $$f .cpp).o || exit 1; \
+	done
+	$(NVCC) -O2 $(CUDA_GENCODE) -cudart shared -Xcompiler -pthread -o $@ bin/bench_ops.o bin/bench_train_cuda.o bin/bench_loss_cuda.o bin/raster_cuda.o bin/structure_cuda_kernel.o \
+		bin/bench_raster_cpu.o bin/bench_loss.o bin/bench_pipeline.o bin/bench_densify.o bin/bench_colmap_io.o \
+		bin/bench_image_io.o bin/bench_ply_io.o bin/bench_train_core.o bin/bench_upstream.o bin/bench_structure.o \
+		bin/bench_structure_densify.o $(CUDA_LDFLAGS)
+
+bench_ops: bin/bench_ops
+	./bin/bench_ops
 
 cuda: bin/igs-native-cuda
 

@@ -231,6 +231,35 @@ IGS_DEVICE void raster_kernel_tile_forward(int W, int H, int tiles_x, const int*
     out_img[base + 2] = o2;
 }
 
+// Same math as raster_kernel_tile_forward, but the block is laid out as one 16x16 tile instead of
+// 256 consecutive linear pixels. The 256 pixels of a tile share one gaussian list, so every
+// mx/my/cA/cB/cC/rad/op/colour load in the loop is now the same address for the whole block and is
+// broadcast from L1 instead of being fetched per pixel (a linear block spans two tiles, so its warp
+// alternates between two lists). Bitwise identical results, since only the thread->pixel mapping
+// changes.
+IGS_DEVICE void raster_kernel_tile_forward_blk(int W, int H, int tiles_x, const int* __restrict__ tile_off,
+                                               const int* __restrict__ tile_gid, const float* __restrict__ mx,
+                                               const float* __restrict__ my, const float* __restrict__ cA,
+                                               const float* __restrict__ cB, const float* __restrict__ cC,
+                                               const float* __restrict__ rad, const float* __restrict__ op,
+                                               const float* __restrict__ r0, const float* __restrict__ r1,
+                                               const float* __restrict__ r2, int smooth,
+                                               float* __restrict__ out_img) {
+    // 2-D grid so the tile index needs no integer div/mod (that alone cost ~5% at 4K)
+    const int tile = blockIdx.y * tiles_x + blockIdx.x;
+    const int lx = threadIdx.x & 15, ly = threadIdx.x >> 4;
+    const int x = blockIdx.x * 16 + lx, y = blockIdx.y * 16 + ly;
+    if (x >= W || y >= H) return;
+    const int kb = tile_off[tile], ke = tile_off[tile + 1];
+    float o0, o1, o2;
+    igs_pixel_forward_core(x, y, tile_gid, kb, ke, (const unsigned char*)0, mx, my, cA, cB, cC, rad, op, r0, r1,
+                           r2, smooth, &o0, &o1, &o2);
+    const size_t base = ((size_t)y * (size_t)W + (size_t)x) * 3;
+    out_img[base + 0] = o0;
+    out_img[base + 1] = o1;
+    out_img[base + 2] = o2;
+}
+
 IGS_DEVICE void raster_kernel_tile_backward(int W, int H, int tiles_x, const int* __restrict__ tile_off,
                                             const int* __restrict__ tile_gid,
                                             const float* __restrict__ mx, const float* __restrict__ my,

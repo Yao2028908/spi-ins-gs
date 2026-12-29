@@ -78,8 +78,13 @@ static void print_usage() {
         "  --structure-opacity-ceiling F      upstream: opacity cap after a structure event (default 0.8)\n"
         "  --structure-prune-min-opacity F    upstream: structure prune opacity threshold (default 0.05)\n"
         "  --compact-box-mult F  InstantGS compact_box_mult: tile/eval box scale (default 1.0; Mip-NeRF360 0.25)\n"
+#ifdef IGS_WITH_CUDA
+        "  --backend NAME        cuda (tiled, default) | cuda-ref (naive)\n"
+        "                        [this build is CUDA-only: the cpu and cpu-ref backends were removed]\n"
+#else
         "  --backend NAME        cpu (tiled, default) | cpu-ref (naive) | cuda (tiled) | cuda-ref (naive)\n"
-        "                        (cuda* need the -cuda build; g_igs_smooth isn't a CLI flag and never triggers)\n"
+        "                        (cuda* need the -cuda build)\n"
+#endif
         "  --sh-degree N         spherical-harmonics degree 0..3 (default 3; with --init-ply: default = file's degree,\n"
         "                        smaller truncates, larger is an error)\n"
         "  --ssim-weight F       D-SSIM weight in loss = (1-w)*L1 + w*(1-SSIM) (default 0.2; 0 = L1 only)\n"
@@ -319,22 +324,45 @@ static void apply_threads(const CommonOpts& o) {
 }
 
 static const RenderBackend* select_backend(const CommonOpts& o, std::string& name_out) {
+#ifdef IGS_WITH_CUDA
+    const std::string backend = o.get_str("backend", "cuda");  // CUDA build: GPU by default
+#else
     const std::string backend = o.get_str("backend", "cpu");
+#endif
     name_out = backend;
     g_igs_lazy_tiles = false;
+#ifdef IGS_WITH_CUDA
+    // CUDA-only build: the CPU backends are deliberately not selectable. A CPU fallback must never be
+    // silent -- one accidental --backend cpu used to turn a 10 s run into an hour of host rasterization.
+    if (backend == "cpu" || backend == "cpu-ref") {
+        std::fprintf(stderr,
+                     "error: --backend %s is not available in this CUDA-only build. Use --backend cuda "
+                     "(build the CPU binary with `make cpu` if you really need the host rasterizer)\n",
+                     backend.c_str());
+        return nullptr;
+    }
+    if (backend == "cuda") {
+        g_igs_lazy_tiles = true;
+        return &kBackendCuda;
+    }
+    if (backend == "cuda-ref") {
+        g_igs_lazy_tiles = true;
+        return &kBackendCudaRef;
+    }
+#else
     if (backend == "cpu") return &kBackendCpu;
     if (backend == "cpu-ref") return &kBackendCpuRef;
-#ifdef IGS_WITH_CUDA
-    if (backend == "cuda") { g_igs_lazy_tiles = true; return &kBackendCuda; }
-    if (backend == "cuda-ref") { g_igs_lazy_tiles = true; return &kBackendCudaRef; }
-#else
     if (backend == "cuda" || backend == "cuda-ref") {
         std::fprintf(stderr, "error: --backend %s requested but this binary was built without CUDA (use `make cuda`)\n",
                      backend.c_str());
         return nullptr;
     }
 #endif
+#ifdef IGS_WITH_CUDA
+    std::fprintf(stderr, "error: unknown --backend %s (cuda|cuda-ref)\n", backend.c_str());
+#else
     std::fprintf(stderr, "error: unknown --backend %s (cpu|cpu-ref|cuda|cuda-ref)\n", backend.c_str());
+#endif
     return nullptr;
 }
 
@@ -348,9 +376,15 @@ int main(int argc, char** argv) {
     if (argc < 2) { print_usage(); return 1; }
     const std::string cmd = argv[1];
     if (cmd == "version" || cmd == "--version") {
-        std::printf("igs-native %s (torch-free; tiled CPU/CUDA rasterizer, pinhole + equirect(17) + fisheye(5), "
+#ifdef IGS_WITH_CUDA
+        std::printf("igs-native %s (torch-free; CUDA-only tiled rasterizer, pinhole + equirect(17) + fisheye(5), "
+                    "SH 0-3, D-SSIM, densify, warmup, PLY read/write; no CPU backend in this build)\n",
+                    kVersion);
+#else
+        std::printf("igs-native %s (torch-free; tiled CPU rasterizer, pinhole + equirect(17) + fisheye(5), "
                     "SH 0-3, D-SSIM, densify, warmup, PLY read/write)\n",
                     kVersion);
+#endif
         return 0;
     }
     if (cmd == "help" || cmd == "--help" || cmd == "-h") { print_usage(); return 0; }

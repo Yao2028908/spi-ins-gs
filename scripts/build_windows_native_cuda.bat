@@ -28,6 +28,8 @@ echo [1/3] nvcc CUDA kernels ...
 %NVCC% %NVF% -c "%ROOT%\src\raster_cuda.cu"    -o "%OUT%\raster_cuda.obj"    || exit /b 1
 %NVCC% %NVF% -c "%ROOT%\src\structure_cuda.cu" -o "%OUT%\structure_cuda.obj" || exit /b 1
 %NVCC% %NVF% -c "%ROOT%\src\train_cuda.cu"     -o "%OUT%\train_cuda.obj"     || exit /b 1
+%NVCC% %NVF% -c "%ROOT%\src\loss_cuda.cu"      -o "%OUT%\loss_cuda.obj"      || exit /b 1
+%NVCC% %NVF% -c "%ROOT%\src\freq_cuda.cu"      -o "%OUT%\freq_cuda.obj"      || exit /b 1
 echo [2/3] cl host (CUDA-enabled) ...
 for %%f in (raster_cpu loss pipeline densify colmap_io image_io ply_io train_core upstream structure structure_densify main) do (
   cl /nologo %HOST% /c "%ROOT%\src\%%f.cpp" /Fo"%OUT%\%%f.obj" || exit /b 1
@@ -35,6 +37,7 @@ for %%f in (raster_cpu loss pipeline densify colmap_io image_io ply_io train_cor
 echo [3/3] link static cudart ...
 %NVCC% -O3 -std=c++17 %GENCODE% -cudart static -Xcompiler "/O2" ^
   "%OUT%\raster_cuda.obj" "%OUT%\structure_cuda.obj" "%OUT%\train_cuda.obj" ^
+  "%OUT%\loss_cuda.obj" "%OUT%\freq_cuda.obj" ^
   "%OUT%\raster_cpu.obj" "%OUT%\loss.obj" "%OUT%\pipeline.obj" "%OUT%\densify.obj" ^
   "%OUT%\colmap_io.obj" "%OUT%\image_io.obj" "%OUT%\ply_io.obj" "%OUT%\train_core.obj" ^
   "%OUT%\upstream.obj" "%OUT%\structure.obj" "%OUT%\structure_densify.obj" "%OUT%\main.obj" ^

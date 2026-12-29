@@ -1,0 +1,52 @@
+name: build-windows-native-cuda
+# Builds bin/igs-native.exe — the native (our patched) CUDA trainer, GPU-only build,
+# via scripts/build_windows_native_cuda.bat. windows-2022 + CUDA 12.8 + MSVC 2022.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**.cu'
+      - 'src/**.cuh'
+      - 'src/train_cuda.h'
+      - 'src/loss_cuda.h'
+      - 'src/freq_cuda.h'
+      - 'scripts/build_windows_native_cuda.bat'
+      - '.github/workflows/build-windows-native-cuda.yml'
+jobs:
+  win-native-cuda:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA 12.8
+        uses: Jimver/cuda-toolkit@master
+        with:
+          cuda: '12.8.0'
+          method: 'network'
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build igs-native.exe (CUDA)
+        shell: cmd
+        run: call scripts\build_windows_native_cuda.bat
+
+      - name: Smoke run (--version)
+        shell: cmd
+        run: |
+          bin\igs-native.exe --version
+          if errorlevel 1 exit /b 1
+          bin\igs-native.exe train --help >nul
+          if errorlevel 1 exit /b 1
+
+      - name: Show artifact info
+        shell: pwsh
+        run: |
+          Get-Item bin\igs-native.exe | Format-List Name,Length,LastWriteTime
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: igs-native-windows-cuda
+          path: bin/igs-native.exe
+          if-no-files-found: error

@@ -12,6 +12,11 @@
 #include "optim.h"
 #include "structure.h"
 #include "train_cuda.h"
+#include "loss_cuda.h"
+
+// v0.6.2: frequency-pass timing, [0] = host CPU path, [1] = device path. Reported once per run.
+static double g_freq_ms[2] = {0.0, 0.0};
+static long g_freq_cnt[2] = {0, 0};
 
 static double now_seconds() {
     using namespace std::chrono;
@@ -366,6 +371,11 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
         if (cfg.verbose)
             std::printf("[upstream] device-resident GPU training: proj/sort/tiles/loss/chain/adam on cuda\n");
     }
+    if (!gsess) {
+        // This build ships no CPU trainer. Failing loudly beats silently running the host path.
+        std::fprintf(stderr, "error: the CUDA training session could not be created; this build is GPU-only\n");
+        return TrainResult();
+    }
 #endif
     const int last_densify_iter = o.long_axis_split_iters.empty() ? -1 : o.long_axis_split_iters.back();
     const int last_structure_iter = o.structure_densify_iters.empty() ? -1 : o.structure_densify_iters.back();
@@ -460,13 +470,10 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
 #ifdef IGS_WITH_CUDA
             if (gsess) {
                 FreqViewRef fv;
-                const double vloss = gsess->view_step(g, cam, gt.data(), pl.sh_degree[it], o.lambda_dssim,
-                                                      o.lambda_l2, 1.f / (float)k,
-                                                      it <= stats_until && (int)stats.accum.size() == g.n,
-                                                      pixel_gradient_scale(cam.width * cam.height),
-                                                      collect_freq ? &fv.vd : nullptr);
-                if (!std::isfinite(vloss)) { ok = false; break; }
-                loss_sum += vloss;
+                gsess->view_step(g, cam, gt.data(), pl.sh_degree[it], o.lambda_dssim, o.lambda_l2, 1.f / (float)k,
+                                 it <= stats_until && (int)stats.accum.size() == g.n,
+                                 pixel_gradient_scale(cam.width * cam.height),
+                                 collect_freq ? &fv.vd : nullptr, bi);
                 if (collect_freq) {
                     fv.ci = ci;
                     const uint64_t seed_base = (uint64_t)(cfg.seed ? cfg.seed : 12345u);
@@ -517,6 +524,23 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
                 freq_views.push_back(std::move(fv));
             }
         }
+#ifdef IGS_WITH_CUDA
+        if (ok && gsess) {
+            // single join for the whole batch: pull the k loss-sum slots once, reduce on the host
+            std::vector<double> lsum((size_t)k * 3, 0.0);
+            if (!gsess->flush_losses(k, lsum.data())) {
+                ok = false;
+            } else {
+                const Camera& lc2 = lvl_cams[lv][batch[(size_t)k - 1]];
+                for (int bi2 = 0; bi2 < k; bi2++) {
+                    const double vl = upstream_loss_cuda_finish(&lsum[(size_t)bi2 * 3], lc2.width, lc2.height,
+                                                                o.lambda_dssim, o.lambda_l2);
+                    if (!std::isfinite(vl)) { ok = false; break; }
+                    loss_sum += vl;
+                }
+            }
+        }
+#endif
         if (!ok) {
             if (cfg.verbose) std::printf("[upstream] iter %d: non-finite loss, stopping\n", it);
             break;
@@ -547,11 +571,42 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
         // v0.5: frequency / 27-cell probe statistics (upstream: UpdateFreqStatsCUDA after backwardAndApplyAdam,
         // so the gaussians are post-Adam while projection / gradients are from this iteration's forward)
         if (!freq_views.empty()) {
+            const auto tf0 = std::chrono::steady_clock::now();
+            bool gpu_freq = false;
 #ifdef IGS_WITH_CUDA
-            if (gsess) gsess->download_params(g);  // host freq pass needs post-Adam geometry
+            gpu_freq = gsess && freq_views.front().vd.gpu_slot >= 0;
 #endif
-            for (auto& fv : freq_views)
-                upstream_freq_stats_view(g, cams[(size_t)fv.ci], fv.vd, st_maps[(size_t)fv.ci], o, freq, probes_on);
+            if (gpu_freq) {
+#ifdef IGS_WITH_CUDA
+                // v0.6.2: the whole frequency/probe pass runs on the device. Post-Adam geometry and this
+                // view's pre-Adam projection + gradients are all already device-resident.
+                for (auto& fv : freq_views) {
+                    const char* ferr = nullptr;
+                    if (fv.vd.gpu_slot < 0) continue;
+                    if (!gsess->freq_stats(fv.vd.gpu_slot, fv.ci, cams[(size_t)fv.ci], st_maps[(size_t)fv.ci], o,
+                                           probes_on, fv.vd.seed0, fv.vd.seed1, &ferr)) {
+                        if (cfg.verbose) std::printf("[upstream] iter %d: freq stats failed (%s)\n", it, ferr ? ferr : "?");
+                        ok = false;
+                        break;
+                    }
+                }
+#endif
+            } else {
+#ifdef IGS_WITH_CUDA
+                if (gsess) gsess->download_params(g);  // host freq pass needs post-Adam geometry
+#endif
+                for (auto& fv : freq_views)
+                    upstream_freq_stats_view(g, cams[(size_t)fv.ci], fv.vd, st_maps[(size_t)fv.ci], o, freq,
+                                             probes_on);
+            }
+            // The host path pays a full pre-Adam download plus 27 CPU probe samples per gaussian, so
+            // time it explicitly instead of guessing from end-to-end numbers.
+            {
+                const int mi = gpu_freq ? 1 : 0;
+                g_freq_ms[mi] +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+                g_freq_cnt[mi]++;
+            }
         }
         res.iterations_done = it;
 
@@ -575,7 +630,11 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
         if (pl.any_event(it)) {
             const auto& ev = pl.event[it];
 #ifdef IGS_WITH_CUDA
-            if (gsess) gsess->download(g, adam, stats);  // events run on the host
+            if (gsess) {
+                gsess->download(g, adam, stats);  // events run on the host
+                // v0.6.2: the frequency accumulators live on the device; pull them once per event
+                if (gsess->freq_device_mode() && !gsess->freq_to_host(freq)) ok = false;
+            }
 #endif
             const UpstreamEventResult er = upstream_apply_event(g, it, pl, o, adam, &stats, &freq);
             if (ev.structure) {
@@ -620,6 +679,9 @@ TrainResult train_loop_upstream(Gaussians& g, const std::vector<Camera>& cams,
 #endif
     g_igs_active_sh_degree = -1;
 
+    if (g_freq_cnt[0] || g_freq_cnt[1])
+        std::printf("[freq] host path %.0f ms / %ld passes | device path %.0f ms / %ld passes\n", g_freq_ms[0],
+                    g_freq_cnt[0], g_freq_ms[1], g_freq_cnt[1]);
     res.gaussians_final = g.n;
     res.seconds = now_seconds() - t0;
     if (!losses.empty()) {

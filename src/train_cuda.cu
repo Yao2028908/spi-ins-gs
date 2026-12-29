@@ -17,13 +17,78 @@
 #include <cstring>
 #include <vector>
 
+#include "freq_cuda.h"
 #include "loss.h"
+#include "loss_cuda.h"
+#include "raster_bwd_chunk.cuh"  // transposed chunk-parallel backward (fast path)
+#include "raster_bwd_smem.cuh"  // tiled backward with per-tile SMEM reduction          // fused SMEM upstream loss (L1 + SSIM3 + L2)
 #include "raster_kernel.cuh"  // tiled pixel forward / backward (shared with raster_cuda.cu)
 
 static bool tck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return true;
     std::fprintf(stderr, "[train_cuda] %s: %s\n", what, cudaGetErrorString(e));
     return false;
+}
+
+// ---- optional per-stage GPU profiler (IGS_PROFILE=1) -----------------------
+// Records cudaEvents at stage boundaries and prints ms/view averaged over
+// IGS_PROFILE_EVERY views (default 25). Zero cost when IGS_PROFILE is unset.
+struct StageProf {
+    static constexpr int kMaxStages = 16;
+    bool on = false;
+    const char* name[kMaxStages] = {};
+    cudaEvent_t ev[kMaxStages + 1] = {};
+    double acc[kMaxStages] = {};
+    long views = 0;
+    int nstages = 0;
+    long every = 25;
+
+    void init(const char* const* names, int n) {
+        const char* en = std::getenv("IGS_PROFILE");
+        on = en != nullptr && en[0] != '0';
+        nstages = n;
+        if (const char* e = std::getenv("IGS_PROFILE_EVERY")) every = std::max(1, std::atoi(e));
+        if (!on) return;
+        for (int i = 0; i < n; i++) name[i] = names[i];
+        for (int i = 0; i <= n; i++) cudaEventCreate(&ev[i]);
+    }
+    void mark(int i) { if (on) cudaEventRecord(ev[i]); }
+    void report() {
+        if (!on) return;
+        cudaEventRecord(ev[nstages]);
+        cudaEventSynchronize(ev[nstages]);
+        for (int i = 0; i < nstages; i++) {
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, ev[i], ev[i + 1]);
+            acc[i] += (double)ms;
+        }
+        views++;
+        if (views % every == 0) {
+            double tot = 0.0;
+            for (int i = 0; i < nstages; i++) tot += acc[i];
+            std::fprintf(stderr, "[prof] views=%ld  total=%.3f ms/view=%.3f |", views, tot, tot / (double)views);
+            for (int i = 0; i < nstages; i++)
+                std::fprintf(stderr, " %s=%.3f", name[i], acc[i] / (double)views);
+            std::fprintf(stderr, "\n");
+        }
+    }
+};
+
+static StageProf g_prof;
+static StageProf g_prof_adam;
+static bool g_prof_init = false;
+// stage order inside view_step
+enum { kPProj = 0, kPSort, kPTcount, kPScan, kPFill, kPTSort, kPFwd, kPLoss, kPBwd, kPChain, kPStats, kPNSync };
+static const char* const kStageNames[kPNSync] = {"project", "sort_depth", "tile_count", "tile_scan",
+                                                 "tile_fill", "tile_sort", "forward",   "loss",
+                                                 "backward", "chain",      "stats"};
+static inline void prof_init_once() {
+    if (g_prof_init) return;
+    g_prof_init = true;
+    g_prof.init(kStageNames, kPNSync);
+    static const char* const adam_names[6] = {"adam_mean", "adam_lscale", "adam_quat",
+                                               "adam_opac", "adam_fdc",  "adam_frest"};
+    g_prof_adam.init(adam_names, 6);
 }
 
 // ---- device math helpers (mirror igs.h / sh.h host versions) ----------------
@@ -112,6 +177,120 @@ __device__ __forceinline__ void d_sh_basis_grad(const float* d, int degree, floa
 // ---- session state ----------------------------------------------------------
 struct GpuUpstreamSession::Impl {
     int n = 0, rest = 0, cap_n = 0;
+    // per-view loss-sum slots (device): filled asynchronously, read back once per batch
+    double* dloss = nullptr;
+    int dloss_cap = 0;
+    bool reserve_dloss(int k) {
+        const int need = k * 3;
+        if (need <= dloss_cap) return true;
+        if (dloss) { cudaFree(dloss); dloss = nullptr; dloss_cap = 0; }
+        if (cudaMalloc((void**)&dloss, sizeof(double) * (size_t)(need > 0 ? need : 3)) != cudaSuccess) return false;
+        dloss_cap = need;
+        return true;
+    }
+
+    // ---- v0.6.2: device frequency / 27-probe accumulators -------------------
+    // Layout mirrors UpstreamFreqStats; `nfreq` follows std::vector::resize semantics so the device
+    // state stays equal to the host accumulator across density events (which change n).
+    static constexpr int kMaxFreqSlots = 8;
+    // Every view in a batch overwrites the shared projection buffers, so a frequency view needs its
+    // own copy of the pre-Adam record. These are D2D copies (~41 B/gaussian); the host path instead
+    // downloads the same data over PCIe. Params (opacity/quat/log_scale) are post-Adam and shared.
+    struct FreqSlot {
+        float* mx = nullptr;
+        float* my = nullptr;
+        float* zz = nullptr;
+        float* c0 = nullptr;  // Sigma2D xx
+        float* c1 = nullptr;  // Sigma2D xy
+        float* c2 = nullptr;  // Sigma2D yy
+        float* dm2d = nullptr;
+        int* valid = nullptr;
+        unsigned char* hit = nullptr;
+        float* dout = nullptr;  // W*H*3 : this view's dL/dpixel
+        int cap = 0, W = 0, H = 0, n = 0;
+    };
+    FreqSlot fslot[kMaxFreqSlots];
+    int fslot_cursor = 0;
+    int nfreq = 0;
+    unsigned short* f_vc = nullptr;
+    unsigned short* f_eh = nullptr;
+    unsigned short* f_el = nullptr;
+    unsigned short* f_sk = nullptr;
+    unsigned short* f_ps = nullptr;
+    unsigned short* f_ph = nullptr;
+    float* f_plg = nullptr;
+    std::vector<float*> st_d;  // per-camera structure-tensor map (uploaded once each)
+    std::vector<int> st_dW, st_dH;
+
+    void free_freq_slot(FreqSlot& f) {
+        rel(f.mx); rel(f.my); rel(f.zz); rel(f.c0); rel(f.c1); rel(f.c2); rel(f.dm2d);
+        rel(f.valid); rel(f.hit); rel(f.dout);
+        f.cap = 0; f.W = 0; f.H = 0; f.n = 0;
+    }
+    bool reserve_freq_slot(int slot, int N, int W, int H) {
+        FreqSlot& f = fslot[slot];
+        const int need = W * H * 3;
+        if (f.dout && need <= f.cap && N <= f.n) {
+            f.W = W;
+            f.H = H;
+            f.n = N;
+            return true;
+        }
+        free_freq_slot(f);
+        bool ok = alloc(f.mx, (size_t)N) && alloc(f.my, (size_t)N) && alloc(f.zz, (size_t)N) &&
+                  alloc(f.c0, (size_t)N) && alloc(f.c1, (size_t)N) && alloc(f.c2, (size_t)N) &&
+                  alloc(f.dm2d, (size_t)N * 2) && alloc(f.valid, (size_t)N) && alloc(f.hit, (size_t)N) &&
+                  alloc(f.dout, (size_t)need);
+        if (!ok) {
+            free_freq_slot(f);
+            return false;
+        }
+        f.cap = need;
+        f.W = W;
+        f.H = H;
+        f.n = N;
+        return true;
+    }
+    // Grow or shrink the accumulators to n gaussians, keeping the first min(n, old) entries and zeroing
+    // the rest -- exactly what std::vector::resize does on the host side.
+    bool reserve_freq(int n) {
+        if (n <= 0) return true;
+        if (n == nfreq && f_plg) return true;
+        unsigned short *vc = nullptr, *eh = nullptr, *el = nullptr, *sk = nullptr, *ps = nullptr, *ph = nullptr;
+        float* plg = nullptr;
+        bool ok = alloc(vc, (size_t)n) && alloc(eh, (size_t)n) && alloc(el, (size_t)n) &&
+                  alloc(sk, (size_t)n * 3) && alloc(ps, (size_t)n * 27) && alloc(ph, (size_t)n * 27) &&
+                  alloc(plg, (size_t)n * 27);
+        const int keep = (nfreq > 0) ? (n < nfreq ? n : nfreq) : 0;
+        auto fill = [&](auto* dst, auto* src, size_t stride) {
+            if (!ok) return;
+            if (keep > 0 && src) {
+                if (cudaMemcpyAsync(dst, src, sizeof(*dst) * (size_t)keep * stride, cudaMemcpyDeviceToDevice,
+                                    0) != cudaSuccess) {
+                    ok = false;
+                    return;
+                }
+            }
+            const size_t have = (size_t)keep * stride, total = (size_t)n * stride;
+            if (total > have && cudaMemsetAsync(dst + have, 0, sizeof(*dst) * (total - have), 0) != cudaSuccess)
+                ok = false;
+        };
+        fill(vc, f_vc, 1);
+        fill(eh, f_eh, 1);
+        fill(el, f_el, 1);
+        fill(sk, f_sk, 3);
+        fill(ps, f_ps, 27);
+        fill(ph, f_ph, 27);
+        fill(plg, f_plg, 27);
+        if (!ok) {
+            rel(vc); rel(eh); rel(el); rel(sk); rel(ps); rel(ph); rel(plg);
+            return false;
+        }
+        rel(f_vc); rel(f_eh); rel(f_el); rel(f_sk); rel(f_ps); rel(f_ph); rel(f_plg);
+        f_vc = vc; f_eh = eh; f_el = el; f_sk = sk; f_ps = ps; f_ph = ph; f_plg = plg;
+        nfreq = n;
+        return true;
+    }
     float b1 = 0.6f, b2 = 0.9985f, eps = 1e-8f;
     // parameters (device-authoritative between syncs)
     float *mean = nullptr, *lscale = nullptr, *quat = nullptr, *opac = nullptr, *fdc = nullptr, *frest = nullptr;
@@ -145,11 +324,6 @@ struct GpuUpstreamSession::Impl {
     // view buffers
     int pix_cap = 0;
     float *out = nullptr, *dout = nullptr, *gt = nullptr;
-    // loss planar scratch
-    float *lx = nullptr, *ly = nullptr, *lmx = nullptr, *lmy = nullptr, *lex2 = nullptr, *ley2 = nullptr,
-          *lexy = nullptr, *ltmp = nullptr, *ldmux = nullptr, *ldex2 = nullptr, *ldexy = nullptr, *la1 = nullptr,
-          *la2 = nullptr;
-    double* sums = nullptr;  // l1_sum, l2_sum, ssim_sum
     // backward accumulators
     float *dcol = nullptr, *dop = nullptr, *dm2d = nullptr, *dconic = nullptr, *dm2dabs = nullptr;
     unsigned char* hit = nullptr;
@@ -200,12 +374,8 @@ struct GpuUpstreamSession::Impl {
         bool ok = true;
         if (np > (size_t)pix_cap || !out) {
             rel(out); rel(dout); rel(gt);
-            rel(lx); rel(ly); rel(lmx); rel(lmy); rel(lex2); rel(ley2); rel(lexy); rel(ltmp);
-            rel(ldmux); rel(ldex2); rel(ldexy); rel(la1); rel(la2); rel(sums);
+            rel(out); rel(dout); rel(gt);
             ok = alloc(out, np * 3) && alloc(dout, np * 3) && alloc(gt, np * 3);
-            ok = ok && alloc(lx, np) && alloc(ly, np) && alloc(lmx, np) && alloc(lmy, np) && alloc(lex2, np) &&
-                 alloc(ley2, np) && alloc(lexy, np) && alloc(ltmp, np) && alloc(ldmux, np) && alloc(ldex2, np) &&
-                 alloc(ldexy, np) && alloc(la1, np) && alloc(la2, np) && alloc(sums, 3);
             if (ok) pix_cap = (int)np;
         }
         if (ntiles > tiles_cap || !tcnt) {
@@ -241,8 +411,6 @@ struct GpuUpstreamSession::Impl {
         rel(skey); rel(skey2); rel(sval); rel(sval2);
         rel(tcnt); rel(tcur); rel(toff); rel(pkey); rel(pkey2); rel(pval); rel(pval2);
         rel(out); rel(dout); rel(gt);
-        rel(lx); rel(ly); rel(lmx); rel(lmy); rel(lex2); rel(ley2); rel(lexy); rel(ltmp);
-        rel(ldmux); rel(ldex2); rel(ldexy); rel(la1); rel(la2); rel(sums);
         rel(dcol); rel(dop); rel(dm2d); rel(dconic); rel(dm2dabs); rel(hit);
         rel(gmean); rel(gls); rel(gquat); rel(gopac); rel(gdc); rel(grest);
         if (sort_temp) cudaFree(sort_temp);
@@ -395,80 +563,25 @@ __global__ void k_tfill(int N, int tx_n, int ty_n, const float* mx, const float*
     }
 }
 
-// ---- upstream loss kernels (mirror loss.cpp::upstream_loss) ------------------
-static constexpr float kUpW0 = 0.307801329123f;
-static constexpr float kUpW1 = 0.384397341753f;
-
-__global__ void k_extract(int np, int c, const float* img, const float* gt, float* x, float* y) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= np) return;
-    x[p] = img[(size_t)p * 3 + c];
-    y[p] = gt[(size_t)p * 3 + c];
-}
-__global__ void k_prod(int np, const float* a, const float* b, float* o) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < np) o[p] = a[p] * b[p];
-}
-__global__ void k_conv3h(int W, int H, const float* in, float* out) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= W * H) return;
-    const int x = p % W;
-    float a = kUpW1 * in[p];
-    if (x > 0) a += kUpW0 * in[p - 1];
-    if (x + 1 < W) a += kUpW0 * in[p + 1];
-    out[p] = a;
-}
-__global__ void k_conv3v(int W, int H, const float* in, float* out) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= W * H) return;
-    const int y = p / W;
-    float a = kUpW1 * in[p];
-    if (y > 0) a += kUpW0 * in[p - W];
-    if (y + 1 < H) a += kUpW0 * in[p + W];
-    out[p] = a;
-}
-__global__ void k_loss_point(int np, int c, const float* x, const float* y, const float* mux, const float* muy,
-                             const float* ex2, const float* ey2, const float* exy, float g_l1, float g_l2,
-                             float g_ssim, float* dout, float* d_mux, float* d_ex2, float* d_exy, double* sums) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= np) return;
-    const float C1 = 0.01f * 0.01f, C2 = 0.03f * 0.03f;
-    const float diff = x[p] - y[p];
-    atomicAdd(&sums[0], (double)fabsf(diff));
-    atomicAdd(&sums[1], (double)diff * (double)diff);
-    dout[(size_t)p * 3 + c] += g_l1 * (diff > 0.f ? 1.f : (diff < 0.f ? -1.f : 0.f)) + g_l2 * diff;
-    const float mx = mux[p], my = muy[p];
-    const float A = 2.f * mx * my + C1;
-    const float B = 2.f * (exy[p] - mx * my) + C2;
-    const float C = mx * mx + my * my + C1;
-    const float D = (ex2[p] - mx * mx) + (ey2[p] - my * my) + C2;
-    const float invCD = 1.f / (C * D);
-    atomicAdd(&sums[2], (double)(A * B * invCD));
-    const float dA = g_ssim * B * invCD;
-    const float dB = g_ssim * A * invCD;
-    const float dC = -g_ssim * A * B / (C * C * D);
-    const float dD = -g_ssim * A * B / (C * D * D);
-    d_mux[p] = dA * 2.f * my - dB * 2.f * my + dC * 2.f * mx - dD * 2.f * mx;
-    d_ex2[p] = dD;
-    d_exy[p] = 2.f * dB;
-}
-__global__ void k_loss_acc1(int np, int c, const float* x, const float* a1, const float* a2, float* dout) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < np) dout[(size_t)p * 3 + c] += a1[p] + 2.f * x[p] * a2[p];
-}
-__global__ void k_loss_acc2(int np, int c, const float* y, const float* a1, float* dout) {
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < np) dout[(size_t)p * 3 + c] += y[p] * a1[p];
-}
-
 // ---- chain rule kernel (mirror raster_cpu.cpp::chain_grads, fused grads_add_scaled) ----
 __global__ void k_chain(int N, int rest, int deg, Camera cam, float scale, const float* mean, const float* lscale,
                         const float* quat, const float* opac, const float* frest, const float* mx, const float* my,
                         const float* cA, const float* cB, const float* cC, const float* op, const int* valid,
-                        const float* dcol, const float* dop, const float* dm2d, const float* dconic, float* gmean,
+                        const float* dcol, const float* dop, const float* dm2d, const float* dconic,
+                        const unsigned char* hit, const float* dm2dabs, float* acc, float* accabs,
+                        int* den, unsigned char* ever, float pgs, float* gmean,
                         float* gls, float* gquat, float* gopac, float* gdc, float* grest) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
+    // densify stats fused here: hit is independent of proj validity, so it must run before the early-out
+    if (pgs > 0.f && (hit[i] & 1)) {
+        const float gx = dm2d[(size_t)i * 2 + 0] * pgs, gy = dm2d[(size_t)i * 2 + 1] * pgs;
+        const float ax = dm2dabs[(size_t)i * 2 + 0] * pgs, ay = dm2dabs[(size_t)i * 2 + 1] * pgs;
+        acc[i] += sqrtf(gx * gx + gy * gy);
+        accabs[i] += sqrtf(ax * ax + ay * ay);
+        den[i] += 1;
+        ever[i] = 1;
+    }
     if (!valid[i]) return;  // totals were zeroed by the caller
     const float* Rc = cam.R;
     float C[3];
@@ -628,6 +741,7 @@ __global__ void k_chain(int N, int rest, int deg, Camera cam, float scale, const
     const float q[4] = {w, xq, yq, zq};
     const float qdq = q[0] * dq[0] + q[1] * dq[1] + q[2] * dq[2] + q[3] * dq[3];
     for (int k = 0; k < 4; k++) gquat[(size_t)i * 4 + k] += scale * (dq[k] - q[k] * qdq) / pn;
+
 }
 
 // ---- densify stats (mirror train_core.cpp per-view stats loop) ---------------
@@ -745,6 +859,13 @@ void GpuUpstreamSession::download(Gaussians& g, UpstreamAdam& adam, UpstreamDens
     }
 }
 
+bool GpuUpstreamSession::flush_losses(int k, double* out3) {
+    Impl& s = *p;
+    if (k <= 0 || !out3) return true;
+    if (!s.reserve_dloss(k)) return false;
+    return tck(cudaMemcpy(out3, s.dloss, sizeof(double) * (size_t)k * 3, cudaMemcpyDeviceToHost), "flush losses");
+}
+
 void GpuUpstreamSession::zero_total_grads() {
     Impl& s = *p;
     const size_t n = (size_t)s.n;
@@ -765,22 +886,27 @@ void GpuUpstreamSession::adam_step(const float lr[6], float max_scale) {
     float* params[6] = {s.mean, s.lscale, s.quat, s.opac, s.fdc, s.frest};
     float* grads[6] = {s.gmean, s.gls, s.gquat, s.gopac, s.gdc, s.grest};
     const int stride[6] = {3, 3, 4, 1, 3, s.rest};
+    prof_init_once();
+    g_prof_adam.mark(0);
     for (int k = 0; k < 6; k++) {
-        if (stride[k] == 0) continue;
-        const int count = n * stride[k];
-        k_adam<<<nblocks(count), 256>>>(count, params[k], grads[k], s.am[k], s.av[k], s.at[k], lr[k], s.b1, s.b2,
-                                        s.eps);
+        if (stride[k] != 0) {
+            const int count = n * stride[k];
+            k_adam<<<nblocks(count), 256>>>(count, params[k], grads[k], s.am[k], s.av[k], s.at[k], lr[k], s.b1,
+                                            s.b2, s.eps);
+        }
+        g_prof_adam.mark(k + 1);  // empty stage when this slot is absent
     }
     if (max_scale > 0.f) {
         const float hi = std::log(max_scale);
         k_clamp<<<nblocks(n * 3), 256>>>(n * 3, s.lscale, hi);
     }
     tck(cudaGetLastError(), "adam launch");
+    g_prof_adam.report();
 }
 
 double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam, const float* gt, int deg,
                                      float lambda_dssim, float lambda_l2, float scale, bool collect_stats,
-                                     float pixel_grad_scale, FreqViewData* freq_out) {
+                                     float pixel_grad_scale, FreqViewData* freq_out, int loss_slot) {
     Impl& s = *p;
     const int N = s.n;
     const int W = cam.width, H = cam.height;
@@ -788,12 +914,17 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
     if (!s.reserve_view(W, H)) return NAN;
     if ((int)g_host.mean.size() != N * 3) return NAN;
     const float compact_mult = g_igs_compact_box_mult;
+    double view_loss = 0.0;
+    prof_init_once();
+    tck(cudaMemcpy(s.gt, gt, sizeof(float) * (size_t)np * 3, cudaMemcpyHostToDevice), "up gt");
+    g_prof.mark(kPProj);
 
     // 1. projection + SH
     if (N > 0)
         k_project<<<nblocks(N), 256>>>(N, s.rest, deg, cam, compact_mult, s.mean, s.lscale, s.quat, s.opac, s.fdc,
                                        s.frest, s.mx, s.my, s.cA, s.cB, s.cC, s.cov0, s.cov1, s.cov2, s.rad, s.op,
                                        s.r0, s.r1, s.r2, s.zz, s.valid);
+    g_prof.mark(kPSort);
     // 2. depth sort (valid first, ascending z; stable)
     if (N > 0) {
         k_iota<<<nblocks(N), 256>>>(N, s.sval);
@@ -804,18 +935,37 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         cub::DeviceRadixSort::SortPairs(s.sort_temp, tb, s.skey, s.skey2, s.sval, s.sval2, N, 0, 64);
     }
     const int* order = s.sval2;
+    g_prof.mark(kPTcount);
     // 3. tile binning (device counts -> exclusive scan -> fill -> radix by (tile, depth rank))
     const int tx_n = (W + 15) / 16, ty_n = (H + 15) / 16, ntiles = tx_n * ty_n;
     int total = 0;
     if (N > 0 && ntiles > 0) {
         cudaMemset(s.tcnt, 0, sizeof(int) * (size_t)ntiles);
         k_tcount<<<nblocks(N), 256>>>(N, tx_n, ty_n, s.mx, s.my, s.rad, s.valid, order, s.tcnt);
+        g_prof.mark(kPScan);
         cudaMemset(s.toff, 0, sizeof(int));
         size_t sb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, sb, s.tcnt, s.toff + 1, ntiles);
+        // NOTE: must be InclusiveSum. With ExclusiveSum into toff+1 the last slot
+        // (toff[ntiles]) only holds sum(cnt[0..ntiles-2]), so `total` under-counted the last
+        // tile and k_tfill wrote past the pair buffers (illegal memory access on scenes whose
+        // bottom-right tile is non-empty).
+        cub::DeviceScan::InclusiveSum(nullptr, sb, s.tcnt, s.toff + 1, ntiles);
         if (!s.reserve_temp(s.scan_temp, s.scan_temp_cap, sb)) return NAN;
-        cub::DeviceScan::ExclusiveSum(s.scan_temp, sb, s.tcnt, s.toff + 1, ntiles);
+        cub::DeviceScan::InclusiveSum(s.scan_temp, sb, s.tcnt, s.toff + 1, ntiles);
         cudaMemcpy(&total, s.toff + ntiles, sizeof(int), cudaMemcpyDeviceToHost);
+        if (std::getenv("IGS_TILE_STATS")) {
+            static int shown = 0;
+            if (shown++ < 3) {
+                std::vector<int> hc((size_t)ntiles);
+                cudaMemcpy(hc.data(), s.tcnt, sizeof(int) * (size_t)ntiles, cudaMemcpyDeviceToHost);
+                int mx = 0;
+                long long sum = 0;
+                for (int v : hc) { mx = v > mx ? v : mx; sum += v; }
+                std::fprintf(stderr, "[tiles] ntiles=%d pairs=%d mean=%.1f max=%d\n", ntiles, total,
+                             (double)sum / ntiles, mx);
+            }
+        }
+        g_prof.mark(kPFill);
         if (total > 0) {
             if (!s.reserve_pairs(total)) return NAN;
             cudaMemset(s.tcur, 0, sizeof(int) * (size_t)ntiles);
@@ -827,53 +977,39 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             cub::DeviceRadixSort::SortPairs(s.tile_temp, tb, s.pkey, s.pkey2, s.pval, s.pval2, total, 0, 64);
         }
     }
+    g_prof.mark(kPFwd);
     // 4. tiled forward
-    if (total > 0)
-        raster_kernel_tile_forward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC,
-                                                         s.rad, s.op, s.r0, s.r1, s.r2, 0, s.out);
-    else
-        cudaMemset(s.out, 0, sizeof(float) * (size_t)np * 3);
-    // 5. upstream loss + image gradient
-    tck(cudaMemcpy(s.gt, gt, sizeof(float) * (size_t)np * 3, cudaMemcpyHostToDevice), "up gt");
-    cudaMemset(s.dout, 0, sizeof(float) * (size_t)np * 3);
-    cudaMemset(s.sums, 0, sizeof(double) * 3);
-    {
-        const double Ntot = (double)np * 3.0;
-        const float g_l1 = (float)((1.0 - (double)lambda_dssim) / Ntot);
-        const float g_l2 = (float)(2.0 * (double)lambda_l2 / Ntot);
-        const float g_ssim = (float)(-(double)lambda_dssim / Ntot);
-        for (int c = 0; c < 3; c++) {
-            k_extract<<<nblocks(np), 256>>>(np, c, s.out, s.gt, s.lx, s.ly);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.lx, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.lmx);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.ly, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.lmy);
-            k_prod<<<nblocks(np), 256>>>(np, s.lx, s.lx, s.la1);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.la1, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.lex2);
-            k_prod<<<nblocks(np), 256>>>(np, s.ly, s.ly, s.la1);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.la1, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.ley2);
-            k_prod<<<nblocks(np), 256>>>(np, s.lx, s.ly, s.la1);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.la1, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.lexy);
-            k_loss_point<<<nblocks(np), 256>>>(np, c, s.lx, s.ly, s.lmx, s.lmy, s.lex2, s.ley2, s.lexy, g_l1, g_l2,
-                                               g_ssim, s.dout, s.ldmux, s.ldex2, s.ldexy, s.sums);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.ldmux, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.la1);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.ldex2, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.la2);
-            k_loss_acc1<<<nblocks(np), 256>>>(np, c, s.lx, s.la1, s.la2, s.dout);
-            k_conv3h<<<nblocks(np), 256>>>(W, H, s.ldexy, s.ltmp);
-            k_conv3v<<<nblocks(np), 256>>>(W, H, s.ltmp, s.la1);
-            k_loss_acc2<<<nblocks(np), 256>>>(np, c, s.ly, s.la1, s.dout);
+    if (total > 0) {
+        // one block per 16x16 tile (whole block reads the same gaussian list -> broadcast loads);
+        // IGS_FWD_LINEAR=1 falls back to the old linear-pixel launch for A/B
+        static int fwd_blk = -1;
+        if (fwd_blk < 0) {
+            const char* e = std::getenv("IGS_FWD_LINEAR");
+            fwd_blk = (e && *e == '1') ? 0 : 1;
         }
+        if (fwd_blk)
+            raster_kernel_tile_forward_blk<<<dim3((unsigned)tx_n, (unsigned)((H + 15) / 16)), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my,
+                                                                          s.cA, s.cB, s.cC, s.rad, s.op, s.r0, s.r1,
+                                                                          s.r2, 0, s.out);
+        else
+            raster_kernel_tile_forward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
+                                                             s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.out);
+    } else
+        cudaMemset(s.out, 0, sizeof(float) * (size_t)np * 3);
+    g_prof.mark(kPLoss);
+    // 5. upstream loss + image gradient
+    // fused single-kernel loss: reads (out, gt), writes dout, returns the loss value
+    {
+        // launch only: the fp64 sums stay on the device and are copied into this view slot with an
+        // async D2D copy, so the host stops waiting for the forward before launching the backward.
+        const bool lg = std::getenv("IGS_LOSS_LEGACY") != nullptr;
+        if (!upstream_loss_cuda_launch(s.out, s.gt, W, H, lambda_dssim, lambda_l2, s.dout, lg)) return NAN;
+        if (!s.reserve_dloss(loss_slot + 1)) return NAN;
+        cudaMemcpyAsync(s.dloss + (size_t)loss_slot * 3, upstream_loss_cuda_sums(), sizeof(double) * 3,
+                        cudaMemcpyDeviceToDevice, 0);
+        g_prof.mark(kPBwd);
+        view_loss = 0.0;  // real value is produced by flush_losses() at the end of the batch
     }
-    double hsums[3] = {0, 0, 0};
-    tck(cudaMemcpy(hsums, s.sums, sizeof(double) * 3, cudaMemcpyDeviceToHost), "down sums");
-    const double Ntot = (double)np * 3.0;
-    const double loss = (1.0 - (double)lambda_dssim) * (hsums[0] / Ntot) +
-                        (double)lambda_dssim * (1.0 - hsums[2] / Ntot) + (double)lambda_l2 * (hsums[1] / Ntot);
     // 6. tiled backward
     if (N > 0) {
         cudaMemset(s.dcol, 0, sizeof(float) * (size_t)N * 3);
@@ -883,17 +1019,42 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         cudaMemset(s.dm2dabs, 0, sizeof(float) * (size_t)N * 2);
         cudaMemset(s.hit, 0, (size_t)N);
     }
-    if (total > 0)
-        raster_kernel_tile_backward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC,
-                                                          s.rad, s.op, s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop,
-                                                          s.dm2d, s.dconic, s.dm2dabs, s.hit);
+    if (total > 0) {
+        // Default = reference per-pixel backward. The SMEM-reduction variant
+        // (src/raster_bwd_smem.cuh) is opt-in: it won +30% on an idle GPU at 1080p but lost at
+        // 4K and under contention, see docs/perf-study-*.md.
+        static int bwd_mode = -1;  // 0 = chunk-parallel (fast), 1 = reference, 2 = SMEM reduction
+        if (bwd_mode < 0) {
+            const char* ch = std::getenv("IGS_BWD_CHUNK");
+            const char* sm = std::getenv("IGS_BWD_SMEM");
+            bwd_mode = (ch && *ch == '0') ? 1 : ((sm && *sm == '1') ? 2 : 0);
+        }
+        if (bwd_mode == 1)
+            raster_kernel_tile_backward<<<nblocks(np), 256>>>(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB,
+                                                              s.cC, s.rad, s.op, s.r0, s.r1, s.r2, 0, s.dout,
+                                                              s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs, s.hit);
+        else if (bwd_mode == 2)
+            igs_tile_backward_smem_launch(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op,
+                                          s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
+                                          s.hit);
+        else
+            igs_tile_backward_chunk_launch(W, H, tx_n, s.toff, s.pval2, s.mx, s.my, s.cA, s.cB, s.cC, s.rad, s.op,
+                                           s.r0, s.r1, s.r2, 0, s.dout, s.dcol, s.dop, s.dm2d, s.dconic, s.dm2dabs,
+                                           s.hit);
+    }
+    g_prof.mark(kPChain);
     // 7. chain rule -> scaled accumulation into the total parameter grads
+    static int g_stats_sep = -1;
+    if (g_stats_sep < 0) { const char* e = getenv("IGS_STATS_SEPARATE"); g_stats_sep = (e && e[0] == 49) ? 1 : 0; }
     if (N > 0)
         k_chain<<<nblocks(N), 256>>>(N, s.rest, deg, cam, scale, s.mean, s.lscale, s.quat, s.opac, s.frest, s.mx,
-                                     s.my, s.cA, s.cB, s.cC, s.op, s.valid, s.dcol, s.dop, s.dm2d, s.dconic, s.gmean,
+                                     s.my, s.cA, s.cB, s.cC, s.op, s.valid, s.dcol, s.dop, s.dm2d, s.dconic,
+                                     s.hit, s.dm2dabs, s.sacc, s.saccabs, s.sden, s.sever,
+                                     (g_stats_sep || !collect_stats) ? 0.f : pixel_grad_scale, s.gmean,
                                      s.gls, s.gquat, s.gopac, s.gdc, s.grest);
+    g_prof.mark(kPStats);
     // 8. densify stats
-    if (collect_stats && N > 0)
+    if (collect_stats && N > 0 && g_stats_sep)
         k_stats<<<nblocks(N), 256>>>(N, s.dm2d, s.dm2dabs, s.hit, pixel_grad_scale, s.sacc, s.saccabs, s.sden,
                                      s.sever);
     if (!tck(cudaGetLastError(), "view_step kernels")) return NAN;
@@ -902,6 +1063,33 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         FreqViewData& fv = *freq_out;
         fv.W = W;
         fv.H = H;
+        fv.gpu_slot = -1;
+        static int g_freq_gpu = -1;
+        if (g_freq_gpu < 0) {
+            const char* gf = std::getenv("IGS_FREQ_GPU");
+            g_freq_gpu = (gf && gf[0] == '0') ? 0 : 1;  // default on; IGS_FREQ_GPU=0 restores the host pass
+        }
+        if (g_freq_gpu && np > 0 && s.dout) {
+            // v0.6.2: keep only dL/dpixel on the device. Everything else the frequency pass needs is
+            // already device-resident: the projection buffers hold this view's pre-Adam values and the
+            // parameters are post-Adam by the time freq_stats() runs.
+            const int slot = s.fslot_cursor++ % Impl::kMaxFreqSlots;
+            if (!s.reserve_freq_slot(slot, N, W, H)) return NAN;
+            Impl::FreqSlot& fq = s.fslot[slot];
+            auto d2d = [&](auto* dst, const auto* src, size_t cnt) {
+                return tck(cudaMemcpyAsync((void*)dst, (const void*)src, sizeof(*dst) * cnt,
+                                           cudaMemcpyDeviceToDevice, 0), "freq d2d");
+            };
+            // The shared projection buffers are overwritten by the next view of this batch, so each
+            // frequency view keeps its own pre-Adam record. D2D only -- nothing leaves the device.
+            const bool okc = d2d(fq.mx, s.mx, (size_t)N) && d2d(fq.my, s.my, (size_t)N) &&
+                             d2d(fq.zz, s.zz, (size_t)N) && d2d(fq.c0, s.cov0, (size_t)N) &&
+                             d2d(fq.c1, s.cov1, (size_t)N) && d2d(fq.c2, s.cov2, (size_t)N) &&
+                             d2d(fq.dm2d, s.dm2d, (size_t)N * 2) && d2d(fq.valid, s.valid, (size_t)N) &&
+                             d2d(fq.hit, s.hit, (size_t)N) && d2d(fq.dout, s.dout, (size_t)np * 3);
+            if (!okc) return NAN;
+            fv.gpu_slot = slot;
+        } else {
         fv.proj.assign((size_t)N, ProjGauss());
         fv.m2d.assign((size_t)N * 2, 0.f);
         fv.hit.assign((size_t)N, 0);
@@ -944,8 +1132,12 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         cudaMemcpy(fv.m2d.data(), s.dm2d, sizeof(float) * (size_t)N * 2, cudaMemcpyDeviceToHost);
         cudaMemcpy(fv.hit.data(), s.hit, (size_t)N, cudaMemcpyDeviceToHost);
         cudaMemcpy(fv.d_out.data(), s.dout, sizeof(float) * (size_t)np * 3, cudaMemcpyDeviceToHost);
+        }
     }
-    if (!tck(cudaDeviceSynchronize(), "view_step sync")) return NAN;
+    // NOTE: no cudaDeviceSynchronize here. The per-view kernels stay queued and the batch is joined
+    // once by flush_losses() plus the caller's event points. Removing it is what keeps the device fed
+    // across views instead of draining the queue 1200 times per run.
+    g_prof.report();
     if (std::getenv("IGS_GPU_DEBUG") && N > 0) {
         std::vector<int> vld((size_t)N);
         cudaMemcpy(vld.data(), s.valid, sizeof(int) * (size_t)N, cudaMemcpyDeviceToHost);
@@ -969,7 +1161,7 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
             if (pj.proj[i].valid != vld[i]) firstdiff = i;
         }
         std::fprintf(stderr, "[gpudbg] valid gpu=%d cpu=%d tiles_total=%d imgsum=%.3f loss_gpu=%.6f loss_cpu=%.6f first_valid_diff=%d\n",
-                     gv, cv, total, imgsum, loss, hl, firstdiff);
+                     gv, cv, total, imgsum, view_loss, hl, firstdiff);
         if (firstdiff >= 0) {
             const int i = firstdiff;
             std::fprintf(stderr, "[gpudbg] i=%d cpu(valid=%d mx=%.3f my=%.3f z=%.3f rad=%.1f) gpu(valid=%d)\n", i,
@@ -1003,7 +1195,126 @@ double GpuUpstreamSession::view_step(const Gaussians& g_host, const Camera& cam,
         if (fd >= 0) std::fprintf(stderr, "[gpudbg] off[%d] gpu=%d cpu=%d\n", fd, hoff[fd], tg.offsets[fd]);
         if (gd >= 0) std::fprintf(stderr, "[gpudbg] gid[%d] gpu=%d cpu=%d\n", gd, hgid[gd], tg.gid[gd]);
     }
-    return loss;
+    return view_loss;
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.2: device-side frequency / probe statistics (upstream UpdateFreqStatsCUDA)
+// ---------------------------------------------------------------------------
+bool GpuUpstreamSession::freq_device_mode() const { return p->nfreq > 0; }
+
+bool GpuUpstreamSession::freq_stats(int slot, int ci, const Camera& cam, const StructureTensorMap& st,
+                                    const UpstreamOpts& o, bool probes, uint32_t seed0, uint32_t seed1,
+                                    const char** err) {
+    Impl& s = *p;
+    const int n = s.n;
+    if (n <= 0 || !st.ok()) return true;
+    if (slot < 0) return true;
+    Impl::FreqSlot& fq = s.fslot[slot % Impl::kMaxFreqSlots];
+    if (!fq.dout) return true;
+    if (fq.n != n) return true;  // slot was filled for a different gaussian count (should not happen)
+    if (!s.reserve_freq(n)) {
+        if (err) *err = "freq reserve";
+        return false;
+    }
+
+    // structure-tensor map: one upload per camera, re-uploaded only when the map changes
+    if (ci < 0) ci = 0;
+    if ((int)s.st_d.size() <= ci) {
+        s.st_d.resize((size_t)ci + 1, nullptr);
+        s.st_dW.resize((size_t)ci + 1, 0);
+        s.st_dH.resize((size_t)ci + 1, 0);
+    }
+    if (!s.st_d[ci] || s.st_dW[ci] != st.W || s.st_dH[ci] != st.H) {
+        if (s.st_d[ci]) cudaFree(s.st_d[ci]);
+        s.st_d[ci] = nullptr;
+        if (!tck(cudaMalloc((void**)&s.st_d[ci], sizeof(float) * st.f.size()), "freq st malloc")) return false;
+        if (!tck(cudaMemcpy(s.st_d[ci], st.f.data(), sizeof(float) * st.f.size(), cudaMemcpyHostToDevice),
+                  "freq st upload")) {
+            cudaFree(s.st_d[ci]);
+            s.st_d[ci] = nullptr;
+            return false;
+        }
+        s.st_dW[ci] = st.W;
+        s.st_dH[ci] = st.H;
+    }
+
+    FreqStatsDevArgs a;
+    a.n = n;
+    a.W = fq.W;
+    a.H = fq.H;
+    a.stW = st.W;
+    a.stH = st.H;
+    a.probes = probes ? 1 : 0;
+    a.mx = fq.mx;
+    a.my = fq.my;
+    a.zz = fq.zz;
+    a.cov0 = fq.c0;
+    a.cov1 = fq.c1;
+    a.cov2 = fq.c2;
+    a.valid = fq.valid;
+    a.hit = fq.hit;
+    a.dm2d = fq.dm2d;
+    a.dout = fq.dout;
+    a.opac = s.opac;
+    a.quat = s.quat;
+    a.lscale = s.lscale;
+    a.stf = s.st_d[ci];
+    for (int i = 0; i < 9; i++) a.Rv[i] = cam.R[i];
+
+    // upstream freqCameraTerms(): intrinsics come from the full-res camera + the structure-tensor size
+    const float tan_fovx = (float)cam.width / (2.f * cam.fx);
+    const float tan_fovy = (float)cam.height / (2.f * cam.fy);
+    a.t.cx = ((float)st.W - 1.f) * 0.5f;
+    a.t.cy = ((float)st.H - 1.f) * 0.5f;
+    a.t.limx = 1.3f * tan_fovx;
+    a.t.limy = 1.3f * tan_fovy;
+    a.t.fx = (float)st.W / (2.f * tan_fovx);
+    a.t.fy = (float)st.H / (2.f * tan_fovy);
+    a.t.inv_fx = 1.f / a.t.fx;
+    a.t.inv_fy = 1.f / a.t.fy;
+    a.t.grad_scale = pixel_grad_scale_for(st.W, st.H);
+    a.pgs_view = pixel_gradient_scale(fq.W * fq.H);
+    const float freq_grad_threshold = 0.1f * o.structure_grad_threshold;
+    a.grad_thr2 = freq_grad_threshold * freq_grad_threshold;
+    a.eta_hi = o.eta_high_threshold;
+    a.eta_lo = o.eta_low_threshold;
+    a.probe_radius = o.probe_radius;
+    a.freq_opacity_threshold = o.freq_opacity_threshold;
+    a.seed0 = seed0;
+    a.seed1 = seed1;
+
+    a.view_count = s.f_vc;
+    a.eta_high = s.f_eh;
+    a.eta_low = s.f_el;
+    a.split_k = s.f_sk;
+    a.probe_seen = s.f_ps;
+    a.probe_high = s.f_ph;
+    a.probe_lossgrad = s.f_plg;
+    return freq_stats_view_cuda(a, err);
+}
+
+bool GpuUpstreamSession::freq_to_host(UpstreamFreqStats& fs) {
+    Impl& s = *p;
+    if (s.nfreq <= 0) return true;
+    const int n = s.nfreq;
+    if ((int)fs.view_count.size() != n) fs.resize(n);
+    bool ok = true;
+    ok = ok && tck(cudaMemcpy(fs.view_count.data(), s.f_vc, sizeof(unsigned short) * (size_t)n,
+                              cudaMemcpyDeviceToHost), "freq d2h vc");
+    ok = ok && tck(cudaMemcpy(fs.eta_high.data(), s.f_eh, sizeof(unsigned short) * (size_t)n,
+                              cudaMemcpyDeviceToHost), "freq d2h eh");
+    ok = ok && tck(cudaMemcpy(fs.eta_low.data(), s.f_el, sizeof(unsigned short) * (size_t)n,
+                              cudaMemcpyDeviceToHost), "freq d2h el");
+    ok = ok && tck(cudaMemcpy(fs.split_k.data(), s.f_sk, sizeof(unsigned short) * (size_t)n * 3,
+                              cudaMemcpyDeviceToHost), "freq d2h sk");
+    ok = ok && tck(cudaMemcpy(fs.probe_seen.data(), s.f_ps, sizeof(unsigned short) * (size_t)n * 27,
+                              cudaMemcpyDeviceToHost), "freq d2h ps");
+    ok = ok && tck(cudaMemcpy(fs.probe_high.data(), s.f_ph, sizeof(unsigned short) * (size_t)n * 27,
+                              cudaMemcpyDeviceToHost), "freq d2h ph");
+    ok = ok && tck(cudaMemcpy(fs.probe_lossgrad.data(), s.f_plg, sizeof(float) * (size_t)n * 27,
+                              cudaMemcpyDeviceToHost), "freq d2h plg");
+    return ok;
 }
 
 #endif  // IGS_WITH_CUDA
