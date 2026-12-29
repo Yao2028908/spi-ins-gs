@@ -76,7 +76,7 @@ jobs:
           $exe = Join-Path $env:RUNNER_TEMP 'cuda_12.6.3_windows_network.exe'
           curl.exe -L --retry 4 --retry-delay 5 -o $exe $url
           if ($LASTEXITCODE -ne 0) { throw "CUDA installer download failed" }
-          $pkgs = @('-s', 'nvcc_12.6', 'cudart_12.6', 'cudart_dev_12.6', 'cublas_12.6', 'cublas_dev_12.6', 'cusolver_12.6', 'cusolver_dev_12.6', 'visual_studio_integration_12.6')
+          $pkgs = @('-s', 'nvcc_12.6', 'cudart_12.6', 'cublas_12.6', 'cublas_dev_12.6', 'cusolver_12.6', 'cusolver_dev_12.6', 'visual_studio_integration_12.6')
           $p = Start-Process -FilePath $exe -ArgumentList $pkgs -Wait -PassThru
           if ($p.ExitCode -ne 0) {
             Write-Host "CUDA installer exit code: $($p.ExitCode)"
