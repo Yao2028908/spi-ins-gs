@@ -21,7 +21,7 @@ $vcpkgInc = Join-Path $VcpkgRoot "installed\$triplet\include"
 $vcpkgLib = Join-Path $VcpkgRoot "installed\$triplet\lib"
 if (-not (Test-Path $nvcc)) { throw "nvcc not found at $nvcc (set CUDA_PATH)" }
 if (-not (Test-Path (Join-Path $vcpkgInc "turbojpeg.h"))) {
-  throw "turbojpeg.h not found in $vcpkgInc; run: vcpkg install libjpeg-turbo:$triplet"
+  throw "turbojpeg.h not found in $vcpkgInc; run: vcpkg install 'libjpeg-turbo[turbojpeg]:$triplet'"
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $out = (Resolve-Path $OutDir).Path
@@ -58,8 +58,14 @@ foreach ($f in @("pipeline", "export", "image", "main")) {
 
 # link with link.exe (static CRT + static libjpeg-turbo)
 $exe = Join-Path $out "flashsfm_sfm.exe"
+$jpgLibs = Get-ChildItem $vcpkgLib -Filter "*.lib" |
+  Where-Object { $_.Name -match '(?i)turbojpeg|^jpeg\.lib$' } |
+  ForEach-Object { $_.FullName }
+if (-not ($jpgLibs | Where-Object { $_ -match '(?i)turbojpeg' })) {
+  throw "TurboJPEG import/static library not found in $vcpkgLib; install libjpeg-turbo[turbojpeg]:x64-windows-static"
+}
 $linkArgs = @("/NOLOGO", "/OUT:$exe", "/LIBPATH:$cudaLib", "/LIBPATH:$vcpkgLib") + $objs +
-  @("cublas.lib", "cusolver.lib", "cudart.lib", "turbojpeg.lib", "jpeg.lib")
+  @("cublas.lib", "cusolver.lib", "cudart.lib") + $jpgLibs
 & link.exe @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 
