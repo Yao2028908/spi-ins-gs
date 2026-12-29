@@ -133,12 +133,12 @@ raster_kernel_tile_backward_chunk(int W, int H, int tiles_x, const int* __restri
             if (__all_sync(0xffffffffu, !active)) break;  // uniform across the warp -> safe exit
             const int i = tile_gid[k];
             const float dx = px - mx[i], dy = py - my[i];
-            const bool near = !(fabsf(dx) > rad[i] || fabsf(dy) > rad[i]);
+            const bool nbr = !(fabsf(dx) > rad[i] || fabsf(dy) > rad[i]);   // `near` is a macro in windows.h
             float power = 0.f;
-            if (active && near) power = -0.5f * (cA[i] * dx * dx + 2.f * cB[i] * dx * dy + cC[i] * dy * dy);
+            if (active && nbr) power = -0.5f * (cA[i] * dx * dx + 2.f * cB[i] * dx * dy + cC[i] * dy * dy);
             float a = 0.f;
             bool acc = false;
-            if (active && near && power <= 0.f) {
+            if (active && nbr && power <= 0.f) {
                 a = op[i] * expf(power);
                 if (a >= 1.f / 255.f) {
                     if (a > 0.99f) a = 0.99f;
